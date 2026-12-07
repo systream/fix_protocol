@@ -1,7 +1,8 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use fix_protocol::{Field, Message, Session};
+use fix_protocol::msg_types::HEARTBEAT;
+use fix_protocol::{Auth, Field, Message};
 use rand::RngExt;
 use rand::distr::{Alphanumeric, SampleString};
 
@@ -67,14 +68,14 @@ fn load2(threads: usize, n: usize) {
             println!("{thread_idx} should do the {start} to {end}");
             let sender: String = String::from("SenderId");
             let target: String = String::from("target");
-            let mut session: Session = Session::new(sender, target);
-            session.set_seq_num(start as u128);
+            let auth = Auth::new(sender, target);
+            let mut seq_num: u64 = start as u64;
             for _seq in start..end {
-                let mut msg: Message = Message::new(&mut session, "TEST".into());
+                let mut msg: Message = Message::new(HEARTBEAT.into(), &auth, seq_num);
                 gen_message_fields(&mut msg, &mut rng);
                 //println!("message {seq} generated in {thread_idx}");
                 let wire_msg = msg.encode();
-                msg.increase_seq_num();
+                seq_num += 1;
                 tx_thread.send(wire_msg).unwrap();
             }
         });
