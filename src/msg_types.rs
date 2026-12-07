@@ -1,0 +1,1 @@
+pub const HEARTBEAT: u32 = 0;
