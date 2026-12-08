@@ -19,4 +19,7 @@ fn main() {
     
     msg2.add(TEST_REQ_ID, "DEF".into());
     println!("msg2: {}", msg2.encode());
+
+    let encoded = msg2.encode();
+    Message::decode(&encoded);
 }

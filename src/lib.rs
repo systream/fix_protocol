@@ -2,12 +2,17 @@ pub mod tags;
 pub mod msg_types;
 use std::fmt;
 use std::fmt::Write;
+use std::fs::File;
 use std::sync::Arc;
+use crate::field::FieldValue::Text;
 use crate::tags::*;
 use crate::field::*;
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 pub use field::{Field, FieldValue};
 pub mod field;
+
+const MSG_EXTRA_SIZE: usize = 32; // number of extra bytes of the msg_len
+const CHECKSUM_LEN: usize = 7; // the checksum tag length
 
 
 pub enum FixVersion {
@@ -41,6 +46,16 @@ pub struct Message {
     send_time: Option<DateTime<Utc>>
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    MalformedField(String),
+    InvalidTag(String),
+    InvalidValue { tag: u32, value: String },
+    MissingTag(u32),
+    InvalidChecksum { expected: u8, actual: u8 },
+    InvalidBodyLength { expected: usize, actual: usize },
+}
+
 impl Message {
     pub fn new(msg_type: FieldValue, auth: &Auth, msg_seq_num: u64) -> Self {
         Self { 
@@ -52,18 +67,6 @@ impl Message {
         }
     }
 
-    pub fn set_send_time(&mut self, send_time: DateTime<Utc>) {
-        self.send_time = Option::Some(send_time);
-    }
-
-    //pub fn decode(message: String) -> (Self, Session) {
-    //    let sender = String::from("noimpl");
-    //    let target = String::from("noimpl");
-    //    let mut session: Session = Session::new(sender, target);
-    //    let mut message = Self::new(&mut session, "0".into());
-    //    return (message, session);
-    //}
-
     pub fn push(&mut self, field: Field) {
         self.body.push(field);
     }
@@ -71,6 +74,85 @@ impl Message {
     pub fn add(&mut self, tag: u32, value: FieldValue) {
         self.push(Field::new(tag, value));
     }
+
+    pub fn set_send_time(&mut self, send_time: DateTime<Utc>) {
+        self.send_time = Option::Some(send_time);
+    }
+
+    pub fn decode(raw: &str) -> Result<Message, DecodeError> {
+
+        // first part should be the version
+        // than the length there should be a length check,
+        // if the message is not long enought than stop with error
+        // @todo version checj
+        let (_version_tag, _version_value, rest) = Self::parse_next(raw);
+        // @todo msg tag check
+        let (_msg_len_tag, msg_len_str, rest) = Self::parse_next(rest);
+
+        let msg_len: usize = msg_len_str.parse().unwrap();
+
+        let expected_msg_len: usize = rest.len() - CHECKSUM_LEN;
+
+        if msg_len != expected_msg_len {
+            return Result::Err(DecodeError::InvalidBodyLength { expected: expected_msg_len - MSG_EXTRA_SIZE, actual: msg_len });
+        }
+
+        let (_msg_type_tag, msg_type, rest) = Self::parse_next(rest);
+
+        let mut body: Vec<Field> = Vec::new();
+        Self::parse_into(rest, &mut body);
+
+        // validate checksum
+        let checksum_field: Field = body.pop().unwrap();
+        if checksum_field.tag == CHECK_SUM {
+            let checksum_field_value = match checksum_field.value {
+                FieldValue::Text(s) => s,
+                FieldValue::Number(_) => return Result::Err(DecodeError::InvalidValue { tag: CHECK_SUM, value: String::from("number!?")}),
+            }.parse::<u8>().unwrap();
+            let raw_len = raw.len() - CHECKSUM_LEN;
+            let checksum: u8 = Self::calculate_checksum(&raw[0..raw_len]);
+            if checksum != checksum_field_value {
+                return Result::Err(DecodeError::InvalidChecksum { expected: checksum, actual: checksum_field_value });
+            }
+        } else {
+            return Result::Err(DecodeError::MissingTag(CHECK_SUM));
+        }
+    
+        let auth: Auth = Auth::new(String::from("test"), String::from("test"));
+
+        let message: Message = Message { 
+            msg_type: FieldValue::Text(msg_type.to_string()), 
+            auth: auth, 
+            msg_seq_num: 1, 
+            body: body, 
+            send_time: Option::None 
+        };
+
+        return Result::Ok(message);
+
+
+    }
+
+    fn parse_tag(field: &str) -> (&str, &str) {
+        field.split_once('=').unwrap()
+    }
+
+    fn parse_next(raw: &str) -> (u32, &str, &str) {
+        let (field, rest) = raw.split_once(SEPARATOR).unwrap();
+        let (tag, value) = Self::parse_tag(field);
+        let tag_num: u32 = tag.parse().unwrap();
+        (tag_num, value, rest)
+    }
+
+
+    fn parse_into(raw: &str, body: &mut Vec<Field>) {
+        let (tag, value, rest) = Self::parse_next(raw);
+        body.push(Field::new(tag, value));
+        if rest.len() != 0 {
+            Self::parse_into(rest, body)
+        }
+    }
+
 
     /// Encodes the fix message
     /// # Example 
@@ -108,19 +190,24 @@ impl Message {
         }
 
         let size: usize = message.len();
-        let mut full_message: String = String::with_capacity(size + 32);
+        let mut full_message: String = String::with_capacity(size + MSG_EXTRA_SIZE);
 
         Self::add_tag(&mut full_message, BEGIN_STRING, "FIX.4.2");
         Self::add_tag(&mut full_message, BODY_LENGTH, &size);
 
         full_message.push_str(&message);
 
-        let mut checksum: u8 = 0;
-        for byte in full_message.as_bytes() {
-            checksum = checksum.wrapping_add(*byte);
-        }
+        let checksum: u8 = Self::calculate_checksum(&full_message);
         let _ = write!(full_message, "{}={:03}{}", CHECK_SUM, checksum, SEPARATOR);
         full_message
+    }
+
+    fn calculate_checksum(msg: &str) -> u8 {
+        let mut checksum: u8 = 0;
+        for byte in msg.as_bytes() {
+            checksum = checksum.wrapping_add(*byte);
+        }
+        checksum
     }
 
     fn add_tag(message: &mut String, field: u32, value: impl fmt::Display) {
@@ -146,10 +233,18 @@ impl fmt::Display for Message {
 mod tests {
     use crate::msg_types::HEARTBEAT;
 
-use super::*;
+    use super::*;
 
     #[test]
-    fn proper_length_calculation() {
+    fn deode_test() {
+                      //"8=FIX.4.2|9=55|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|10=187|";
+        let msg = "8=FIX.4.2\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=187\u{1}";
+        let m = Message::decode(msg);
+        println!("msg: {0}", m.unwrap());
+    }
+
+    #[test]
+    fn encode_test() {
         let sender = String::from("sender");
         let target = String::from("target");
         let auth: Auth = Auth::new(sender, target);
@@ -157,7 +252,7 @@ use super::*;
         let mut msg = Message::new(HEARTBEAT.into(), &auth, seq_number);
 
     
-        let send_time: DateTime<Utc> = NaiveDateTime::parse_from_str("20270101-01:01:01.000","%Y%m%d-%H:%M:%S%.3f",).unwrap().and_utc();
+        let send_time: DateTime<Utc> = chrono::NaiveDateTime::parse_from_str("20270101-01:01:01.000","%Y%m%d-%H:%M:%S%.3f",).unwrap().and_utc();
         msg.set_send_time(send_time);
 
         // empty
