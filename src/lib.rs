@@ -88,47 +88,152 @@ impl Message {
     }
 
     pub fn decode(raw: &str) -> Result<Message, DecodeError> {
-
-        // first part should be the version
-        // than the length there should be a length check,
-        // if the message is not long enought than stop with error
-        // @todo version checj
-        let (_version_tag, _version_value, rest) = Self::parse_next(raw);
-        // @todo msg tag check
-        let (_msg_len_tag, msg_len_str, rest) = Self::parse_next(rest);
-
-        let msg_len: usize = msg_len_str.parse().unwrap();
-
-        let expected_msg_len: usize = rest.len() - CHECKSUM_LEN;
-
-        if msg_len != expected_msg_len {
-            return Result::Err(DecodeError::InvalidBodyLength { expected: expected_msg_len - MSG_EXTRA_SIZE, actual: msg_len });
+        if raw.is_empty() {
+            return Err(DecodeError::MalformedField(String::new()));
         }
 
-        let (_msg_type_tag, msg_type, rest) = Self::parse_next(rest);
+        // Tag 8: BeginString (must be first)
+        let (version_tag, version_value, rest) = Self::parse_next(raw)?;
+        if version_tag != BEGIN_STRING {
+            return Err(DecodeError::MissingTag(BEGIN_STRING));
+        }
+        if version_value.is_empty() {
+            return Err(DecodeError::InvalidValue {
+                tag: BEGIN_STRING,
+                value: version_value.to_string(),
+            });
+        }
+
+        // Tag 9: BodyLength (must be second)
+        let (msg_len_tag, msg_len_str, rest) = Self::parse_next(rest)?;
+        if msg_len_tag != BODY_LENGTH {
+            return Err(DecodeError::MissingTag(BODY_LENGTH));
+        }
+        if msg_len_str.is_empty() || !msg_len_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DecodeError::InvalidValue {
+                tag: BODY_LENGTH,
+                value: msg_len_str.to_string(),
+            });
+        }
+        let msg_len: usize = msg_len_str.parse().map_err(|_| DecodeError::InvalidValue {
+            tag: BODY_LENGTH,
+            value: msg_len_str.to_string(),
+        })?;
+
+        let expected_msg_len =
+            rest.len()
+                .checked_sub(CHECKSUM_LEN)
+                .ok_or(DecodeError::InvalidBodyLength {
+                    expected: rest.len(),
+                    actual: msg_len,
+                })?;
+
+        if msg_len != expected_msg_len {
+            return Err(DecodeError::InvalidBodyLength {
+                expected: expected_msg_len,
+                actual: msg_len,
+            });
+        }
+
+        // Tag 35: MsgType (must be third)
+        let (msg_type_tag, msg_type, rest) = Self::parse_next(rest)?;
+        if msg_type_tag != MSG_TYPE {
+            return Err(DecodeError::MissingTag(MSG_TYPE));
+        }
+        if msg_type.is_empty() {
+            return Err(DecodeError::InvalidValue {
+                tag: MSG_TYPE,
+                value: String::new(),
+            });
+        }
 
         let mut body: Vec<Field> = Vec::new();
         let mut special_fields: HashMap<u32, String> = HashMap::new();
-        Self::parse_into(rest, &mut body, &mut special_fields);
+        Self::parse_into(rest, &mut body, &mut special_fields)?;
 
-        // validate checksum
-        let checksum_field: Field = body.pop().unwrap();
-        if checksum_field.tag == CHECK_SUM {
-            let checksum_field_value = match checksum_field.value {
-                FieldValue::Text(s) => s,
-                FieldValue::Number(_) => return Result::Err(DecodeError::InvalidValue { tag: CHECK_SUM, value: String::from("number!?")}),
-            }.parse::<u8>().unwrap();
-            let raw_len = raw.len() - CHECKSUM_LEN;
-            let checksum: u8 = Self::calculate_checksum(&raw[0..raw_len]);
-            if checksum != checksum_field_value {
-                return Result::Err(DecodeError::InvalidChecksum { expected: checksum, actual: checksum_field_value });
-            }
-        } else {
-            return Result::Err(DecodeError::MissingTag(CHECK_SUM));
+        // Validate checksum (must be last field, 3 ASCII digits 000..=255)
+        let checksum_field = body.pop().ok_or(DecodeError::MissingTag(CHECK_SUM))?;
+        if checksum_field.tag != CHECK_SUM {
+            return Err(DecodeError::MissingTag(CHECK_SUM));
         }
-    
-        let sender_comp_id = special_fields.get(&SENDER_COMP_ID).unwrap().clone();
-        let target_comp_id = special_fields.get(&TARGET_COMP_ID).unwrap().clone();
+        let checksum_str = match checksum_field.value {
+            FieldValue::Text(s) => s,
+            FieldValue::Number(n) => {
+                return Err(DecodeError::InvalidValue {
+                    tag: CHECK_SUM,
+                    value: n.to_string(),
+                });
+            }
+        };
+        if checksum_str.len() != 3 || !checksum_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DecodeError::InvalidValue {
+                tag: CHECK_SUM,
+                value: checksum_str,
+            });
+        }
+        let checksum_field_value: u8 =
+            checksum_str
+                .parse()
+                .map_err(|_| DecodeError::InvalidValue {
+                    tag: CHECK_SUM,
+                    value: checksum_str,
+                })?;
+
+        let raw_len = raw.len() - CHECKSUM_LEN;
+        let checksum: u8 = Self::calculate_checksum(&raw.as_bytes()[..raw_len]);
+        if checksum != checksum_field_value {
+            return Err(DecodeError::InvalidChecksum {
+                expected: checksum,
+                actual: checksum_field_value,
+            });
+        }
+
+        let sender_comp_id = special_fields
+            .remove(&SENDER_COMP_ID)
+            .ok_or(DecodeError::MissingTag(SENDER_COMP_ID))?;
+        if sender_comp_id.is_empty() {
+            return Err(DecodeError::InvalidValue {
+                tag: SENDER_COMP_ID,
+                value: sender_comp_id,
+            });
+        }
+
+        let target_comp_id = special_fields
+            .remove(&TARGET_COMP_ID)
+            .ok_or(DecodeError::MissingTag(TARGET_COMP_ID))?;
+        if target_comp_id.is_empty() {
+            return Err(DecodeError::InvalidValue {
+                tag: TARGET_COMP_ID,
+                value: target_comp_id,
+            });
+        }
+
+        let seq_num_str = special_fields
+            .remove(&MSG_SEQ_NUM)
+            .ok_or(DecodeError::MissingTag(MSG_SEQ_NUM))?;
+        if seq_num_str.is_empty() || !seq_num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(DecodeError::InvalidValue {
+                tag: MSG_SEQ_NUM,
+                value: seq_num_str,
+            });
+        }
+        let msg_seq_num: u64 = seq_num_str.parse().map_err(|_| DecodeError::InvalidValue {
+            tag: MSG_SEQ_NUM,
+            value: seq_num_str,
+        })?;
+
+        let send_time = match special_fields.remove(&SENDING_TIME) {
+            Some(ts) => {
+                let naive = chrono::NaiveDateTime::parse_from_str(&ts, "%Y%m%d-%H:%M:%S%.3f")
+                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(&ts, "%Y%m%d-%H:%M:%S"))
+                    .map_err(|_| DecodeError::InvalidValue {
+                        tag: SENDING_TIME,
+                        value: ts,
+                    })?;
+                Some(naive.and_utc())
+            }
+            None => None,
+        };
 
         let auth: Auth = Auth::new(sender_comp_id, target_comp_id);
 
@@ -138,42 +243,62 @@ impl Message {
             other => Cow::Owned(other.to_string()),
         };
 
-        let message: Message = Message { 
+        Ok(Message {
             msg_type,
             auth,
-            msg_seq_num: 1, 
+            msg_seq_num,
             body,
-            send_time: Option::None 
-        };
-
-        Result::Ok(message)
+            send_time,
+        })
     }
 
-    fn parse_tag(field: &str) -> (&str, &str) {
-        field.split_once('=').unwrap()
+    fn parse_tag(field: &str) -> Result<(&str, &str), DecodeError> {
+        field
+            .split_once('=')
+            .ok_or_else(|| DecodeError::MalformedField(field.to_string()))
     }
 
-    fn parse_next(raw: &str) -> (u32, &str, &str) {
-        let (field, rest) = raw.split_once(SEPARATOR).unwrap();
-        let (tag, value) = Self::parse_tag(field);
-        let tag_num: u32 = tag.parse().unwrap();
-        (tag_num, value, rest)
+    fn parse_next(raw: &str) -> Result<(u32, &str, &str), DecodeError> {
+        let (field, rest) = raw
+            .split_once(SEPARATOR)
+            .ok_or_else(|| DecodeError::MalformedField(raw.to_string()))?;
+        let (tag, value) = Self::parse_tag(field)?;
+        if tag.is_empty() || tag.starts_with('+') {
+            return Err(DecodeError::InvalidTag(tag.to_string()));
+        }
+        let tag_num: u32 = tag
+            .parse()
+            .map_err(|_| DecodeError::InvalidTag(tag.to_string()))?;
+        if tag_num == 0 {
+            return Err(DecodeError::InvalidTag(tag.to_string()));
+        }
+        Ok((tag_num, value, rest))
     }
 
-
-    fn parse_into(raw: &str, body: &mut Vec<Field>, special_fields: &mut HashMap<u32, String>) {
-        let (tag, value, rest) = Self::parse_next(raw);
-        match tag {
-            TARGET_COMP_ID | SENDER_COMP_ID => {
-                special_fields.insert(tag, value.to_string());
-            },
-            _ =>  {
-                body.push(Field::new(tag, value));
+    fn parse_into(
+        mut raw: &str,
+        body: &mut Vec<Field>,
+        special_fields: &mut HashMap<u32, String>,
+    ) -> Result<(), DecodeError> {
+        while !raw.is_empty() {
+            let (tag, value, rest) = Self::parse_next(raw)?;
+            match tag {
+                TARGET_COMP_ID | SENDER_COMP_ID | MSG_SEQ_NUM | SENDING_TIME => {
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        special_fields.entry(tag)
+                    {
+                        entry.insert(value.to_string());
+                    } else {
+                        body.push(Field::new(tag, value));
+                    }
+                }
+                _ => {
+                    body.push(Field::new(tag, value));
+                }
             }
+            raw = rest;
         }
-        if !rest.is_empty() {
-            Self::parse_into(rest, body, special_fields)
-        }
+        Ok(())
     }
 
 
@@ -220,14 +345,14 @@ impl Message {
 
         full_message.push_str(&message);
 
-        let checksum: u8 = Self::calculate_checksum(&full_message);
+        let checksum: u8 = Self::calculate_checksum(full_message.as_bytes());
         let _ = write!(full_message, "{}={:03}{}", CHECK_SUM, checksum, SEPARATOR);
         full_message
     }
 
-    fn calculate_checksum(msg: &str) -> u8 {
+    fn calculate_checksum(msg: &[u8]) -> u8 {
         let mut checksum: u8 = 0;
-        for byte in msg.as_bytes() {
+        for byte in msg {
             checksum = checksum.wrapping_add(*byte);
         }
         checksum
@@ -257,20 +382,29 @@ impl fmt::Display for Message {
 
 #[cfg(test)]
 mod tests {
-    use crate::msg_types::HEARTBEAT;
+    use crate::msg_types::{HEARTBEAT, LOGON};
 
     use super::*;
 
+    /// Helper to wrap a FIX body (starting at tag 35) with valid BeginString, BodyLength, and CheckSum.
+    fn wrap_fix(body: &str) -> String {
+        let prefix = format!("8=FIX.4.2\x019={}\x01{}", body.len(), body);
+        let checksum = Message::calculate_checksum(prefix.as_bytes());
+        format!("{}10={:03}\x01", prefix, checksum)
+    }
+
     #[test]
-    fn deode_test_happy() {
-                      //"8=FIX.4.2|9=55|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|10=187|";
+    fn decode_test_happy() {
+        //"8=FIX.4.2|9=55|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|10=187|";
         let msg = "8=FIX.4.2\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=187\u{1}";
         let m = Message::decode(msg).unwrap();
-        println!("msg: {0}", m);
-        assert!(m.msg_seq_num == 1);
-        assert!(m.get_message_type() == "0");
-        assert!(m.auth.sender() == "sender");
-        assert!(m.auth.target() == "target");
+        assert_eq!(m.msg_seq_num, 0);
+        assert_eq!(m.get_message_type(), "0");
+        assert_eq!(m.auth.sender(), "sender");
+        assert_eq!(m.auth.target(), "target");
+        assert!(m.send_time.is_some());
+        assert!(m.body.is_empty());
+        assert_eq!(m.encode(), msg);
     }
 
     #[test]
@@ -281,8 +415,12 @@ mod tests {
         let seq_number: u64 = 0;
         let mut msg = Message::new(HEARTBEAT, &auth, seq_number);
 
-    
-        let send_time: DateTime<Utc> = chrono::NaiveDateTime::parse_from_str("20270101-01:01:01.000","%Y%m%d-%H:%M:%S%.3f",).unwrap().and_utc();
+        let send_time: DateTime<Utc> = chrono::NaiveDateTime::parse_from_str(
+            "20270101-01:01:01.000",
+            "%Y%m%d-%H:%M:%S%.3f",
+        )
+        .unwrap()
+        .and_utc();
         msg.set_send_time(send_time);
 
         // empty
@@ -298,9 +436,318 @@ mod tests {
         assert_eq!(encoded, expected);
     }
 
-    //fn assert_encode_decode(msg: &Message, field: Field, expectedValue: FieldValue) {
-    //    let encoded: String = msg.encode();
-    //    //let decodedMsg: Message = Msg::decode(encoded);
-        
-    //}
+    // --- Round-trip & valid edge cases ---
+
+    #[test]
+    fn roundtrip_custom_msg_type_max_seq_and_equals_in_value() {
+        let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
+        let mut msg = Message::new("AE", &auth, u64::MAX);
+        let send_time = chrono::NaiveDateTime::parse_from_str(
+            "20270101-12:34:56.789",
+            "%Y%m%d-%H:%M:%S%.3f",
+        )
+        .unwrap()
+        .and_utc();
+        msg.set_send_time(send_time);
+        msg.add(58, "key=val=123");
+        msg.add(38, 1000u32);
+
+        let wire = msg.encode();
+        let decoded = Message::decode(&wire).unwrap();
+
+        assert_eq!(decoded.get_message_type(), "AE");
+        assert_eq!(decoded.msg_seq_num, u64::MAX);
+        assert_eq!(decoded.send_time, Some(send_time));
+        assert_eq!(decoded.body.len(), 2);
+        assert_eq!(decoded.encode(), wire);
+    }
+
+    #[test]
+    fn roundtrip_utf8_and_empty_body_value() {
+        let auth = Auth::new("S".into(), "T".into());
+        let mut msg = Message::new(LOGON, &auth, 42);
+        let send_time = chrono::NaiveDateTime::parse_from_str(
+            "20270101-01:01:01.000",
+            "%Y%m%d-%H:%M:%S%.3f",
+        )
+        .unwrap()
+        .and_utc();
+        msg.set_send_time(send_time);
+        msg.add(58, "árvíztűrő 🚀");
+        msg.add(TEST_REQ_ID, "");
+
+        let wire = msg.encode();
+        let decoded = Message::decode(&wire).unwrap();
+        assert_eq!(decoded.get_message_type(), LOGON);
+        assert_eq!(decoded.msg_seq_num, 42);
+        assert_eq!(decoded.encode(), wire);
+    }
+
+    #[test]
+    fn decode_sending_time_without_millis_and_omitted() {
+        let raw_no_ms = wrap_fix("35=0\x0149=s\x0156=t\x0134=7\x0152=20270101-01:01:01\x01");
+        let decoded = Message::decode(&raw_no_ms).unwrap();
+        assert_eq!(decoded.msg_seq_num, 7);
+        assert!(decoded.send_time.is_some());
+
+        let raw_no_time = wrap_fix("35=0\x0149=s\x0156=t\x0134=7\x01");
+        let decoded = Message::decode(&raw_no_time).unwrap();
+        assert_eq!(decoded.send_time, None);
+    }
+
+    #[test]
+    fn decode_large_message_iterative_no_stack_overflow() {
+        let auth = Auth::new("S".into(), "T".into());
+        let mut msg = Message::new(HEARTBEAT, &auth, 1);
+        for i in 0..5_000u32 {
+            msg.add(5000 + i, i);
+        }
+        let wire = msg.encode();
+        let decoded = Message::decode(&wire).unwrap();
+        assert_eq!(decoded.body.len(), 5_000);
+    }
+
+    // --- Malformed input & tag syntax edge cases ---
+
+    #[test]
+    fn decode_empty_and_malformed_framing() {
+        assert_eq!(
+            Message::decode("").err(),
+            Some(DecodeError::MalformedField(String::new()))
+        );
+        assert_eq!(
+            Message::decode("8=FIX.4.2").err(),
+            Some(DecodeError::MalformedField("8=FIX.4.2".into()))
+        );
+        assert_eq!(
+            Message::decode("8FIX.4.2\x019=0\x0110=000\x01").err(),
+            Some(DecodeError::MalformedField("8FIX.4.2".into()))
+        );
+    }
+
+    #[test]
+    fn decode_invalid_tags() {
+        assert_eq!(
+            Message::decode("abc=FIX.4.2\x01").err(),
+            Some(DecodeError::InvalidTag("abc".into()))
+        );
+        assert_eq!(
+            Message::decode("=FIX.4.2\x01").err(),
+            Some(DecodeError::InvalidTag(String::new()))
+        );
+        assert_eq!(
+            Message::decode("0=FIX.4.2\x01").err(),
+            Some(DecodeError::InvalidTag("0".into()))
+        );
+        assert_eq!(
+            Message::decode("+8=FIX.4.2\x01").err(),
+            Some(DecodeError::InvalidTag("+8".into()))
+        );
+        assert_eq!(
+            Message::decode("-8=FIX.4.2\x01").err(),
+            Some(DecodeError::InvalidTag("-8".into()))
+        );
+    }
+
+    // --- Header order & value validation ---
+
+    #[test]
+    fn decode_wrong_or_empty_begin_string() {
+        assert_eq!(
+            Message::decode("9=5\x0135=0\x0110=000\x01").err(),
+            Some(DecodeError::MissingTag(BEGIN_STRING))
+        );
+        assert_eq!(
+            Message::decode("8=\x019=5\x0135=0\x0110=000\x01").err(),
+            Some(DecodeError::InvalidValue {
+                tag: BEGIN_STRING,
+                value: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn decode_body_length_edge_cases() {
+        // Wrong second tag
+        assert_eq!(
+            Message::decode("8=FIX.4.2\x0135=0\x0110=000\x01").err(),
+            Some(DecodeError::MissingTag(BODY_LENGTH))
+        );
+        // Non-numeric / signed / empty BodyLength
+        for bad in ["abc", "+10", "-5", ""] {
+            let raw = format!("8=FIX.4.2\x019={bad}\x0135=0\x0110=000\x01");
+            assert_eq!(
+                Message::decode(&raw).err(),
+                Some(DecodeError::InvalidValue {
+                    tag: BODY_LENGTH,
+                    value: bad.into(),
+                })
+            );
+        }
+        // Truncated shorter than CHECKSUM_LEN (must not underflow!)
+        assert_eq!(
+            Message::decode("8=FIX.4.2\x019=55\x0135=0").err(),
+            Some(DecodeError::InvalidBodyLength {
+                expected: 4,
+                actual: 55,
+            })
+        );
+        // Mismatched short BodyLength (< MSG_EXTRA_SIZE, previously underflowed!)
+        assert_eq!(
+            Message::decode("8=FIX.4.2\x019=99\x0135=0\x0110=000\x01").err(),
+            Some(DecodeError::InvalidBodyLength {
+                expected: 5,
+                actual: 99,
+            })
+        );
+    }
+
+    #[test]
+    fn decode_wrong_or_empty_msg_type() {
+        assert_eq!(
+            Message::decode("8=FIX.4.2\x019=5\x0149=a\x0110=000\x01").err(),
+            Some(DecodeError::MissingTag(MSG_TYPE))
+        );
+        assert_eq!(
+            Message::decode("8=FIX.4.2\x019=4\x0135=\x0110=000\x01").err(),
+            Some(DecodeError::InvalidValue {
+                tag: MSG_TYPE,
+                value: String::new(),
+            })
+        );
+    }
+
+    // --- Checksum validation ---
+
+    #[test]
+    fn decode_checksum_edge_cases() {
+        // Wrong checksum value
+        let bad_cs = "8=FIX.4.2\x019=55\x0135=0\x0149=sender\x0156=target\x0134=0\x0152=20270101-01:01:01.000\x0110=188\x01";
+        assert_eq!(
+            Message::decode(bad_cs).err(),
+            Some(DecodeError::InvalidChecksum {
+                expected: 187,
+                actual: 188,
+            })
+        );
+
+        // Non-numeric, out-of-range (>255), signed (+07), wrong length (7)
+        for bad in ["abc", "256", "+07"] {
+            let raw = format!(
+                "8=FIX.4.2\x019=55\x0135=0\x0149=sender\x0156=target\x0134=0\x0152=20270101-01:01:01.000\x0110={bad}\x01"
+            );
+            assert_eq!(
+                Message::decode(&raw).err(),
+                Some(DecodeError::InvalidValue {
+                    tag: CHECK_SUM,
+                    value: bad.into(),
+                })
+            );
+        }
+
+        // Short checksum "10=7\x01" with BodyLength adjusted so it reaches checksum check
+        let short_cs = "8=FIX.4.2\x019=53\x0135=0\x0149=sender\x0156=target\x0134=0\x0152=20270101-01:01:01.000\x0110=7\x01";
+        assert_eq!(
+            Message::decode(short_cs).err(),
+            Some(DecodeError::InvalidValue {
+                tag: CHECK_SUM,
+                value: "7".into(),
+            })
+        );
+
+        // Missing checksum tag (body ends with non-10 tag; BodyLength adjusted to pass length check)
+        let no_cs_body = "35=0\x0149=sender\x0156=target\x0134=0\x0158=hello\x01";
+        let raw_no_cs = format!(
+            "8=FIX.4.2\x019={}\x01{}",
+            no_cs_body.len() - CHECKSUM_LEN,
+            no_cs_body
+        );
+        assert_eq!(
+            Message::decode(&raw_no_cs).err(),
+            Some(DecodeError::MissingTag(CHECK_SUM))
+        );
+
+        // Missing checksum with empty `body` vec (only special_fields parsed)
+        let only_special = "35=0\x0149=sender\x0156=target\x0134=0\x01";
+        let raw_only_special = format!(
+            "8=FIX.4.2\x019={}\x01{}",
+            only_special.len() - CHECKSUM_LEN,
+            only_special
+        );
+        assert_eq!(
+            Message::decode(&raw_only_special).err(),
+            Some(DecodeError::MissingTag(CHECK_SUM))
+        );
+    }
+
+    #[test]
+    fn decode_trailing_garbage_after_checksum() {
+        let valid = wrap_fix("35=0\x0149=s\x0156=t\x0134=1\x01");
+        assert!(Message::decode(&format!("{valid}GARBAGE")).is_err());
+        assert!(Message::decode(&format!("{valid}58=extra\x01")).is_err());
+    }
+
+    // --- Required header fields ---
+
+    #[test]
+    fn decode_missing_or_empty_auth_fields() {
+        let missing_sender = wrap_fix("35=0\x0156=target\x0134=1\x01");
+        assert_eq!(
+            Message::decode(&missing_sender).err(),
+            Some(DecodeError::MissingTag(SENDER_COMP_ID))
+        );
+
+        let empty_sender = wrap_fix("35=0\x0149=\x0156=target\x0134=1\x01");
+        assert_eq!(
+            Message::decode(&empty_sender).err(),
+            Some(DecodeError::InvalidValue {
+                tag: SENDER_COMP_ID,
+                value: String::new(),
+            })
+        );
+
+        let missing_target = wrap_fix("35=0\x0149=sender\x0134=1\x01");
+        assert_eq!(
+            Message::decode(&missing_target).err(),
+            Some(DecodeError::MissingTag(TARGET_COMP_ID))
+        );
+
+        let empty_target = wrap_fix("35=0\x0149=sender\x0156=\x0134=1\x01");
+        assert_eq!(
+            Message::decode(&empty_target).err(),
+            Some(DecodeError::InvalidValue {
+                tag: TARGET_COMP_ID,
+                value: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn decode_missing_or_invalid_seq_num_and_sending_time() {
+        let missing_seq = wrap_fix("35=0\x0149=s\x0156=t\x01");
+        assert_eq!(
+            Message::decode(&missing_seq).err(),
+            Some(DecodeError::MissingTag(MSG_SEQ_NUM))
+        );
+
+        for bad_seq in ["abc", "+1", ""] {
+            let raw = wrap_fix(&format!("35=0\x0149=s\x0156=t\x0134={bad_seq}\x01"));
+            assert_eq!(
+                Message::decode(&raw).err(),
+                Some(DecodeError::InvalidValue {
+                    tag: MSG_SEQ_NUM,
+                    value: bad_seq.into(),
+                })
+            );
+        }
+
+        let bad_time = wrap_fix("35=0\x0149=s\x0156=t\x0134=1\x0152=not-a-timestamp\x01");
+        assert_eq!(
+            Message::decode(&bad_time).err(),
+            Some(DecodeError::InvalidValue {
+                tag: SENDING_TIME,
+                value: "not-a-timestamp".into(),
+            })
+        );
+    }
 }
