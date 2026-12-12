@@ -21,5 +21,5 @@ fn main() {
     println!("msg2: {}", msg2.encode());
 
     let encoded = msg2.encode();
-    Message::decode(&encoded);
+    let _ = Message::decode(&encoded);
 }

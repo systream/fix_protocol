@@ -86,7 +86,9 @@ fn load2(threads: usize, n: usize) {
     //let mut messages: Vec<String> = Vec::with_capacity(n);
     for receiver in rx {
         //println!("message {receiver} received");
+        let decoded_msg = Message::decode(&receiver.as_str()).unwrap();
         black_box(receiver);
+        black_box(decoded_msg);
         //messages.push(receiver);
     }
 }

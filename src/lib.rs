@@ -2,14 +2,13 @@ pub mod tags;
 pub mod msg_types;
 use std::fmt;
 use std::fmt::Write;
-use std::fs::File;
 use std::sync::Arc;
-use crate::field::FieldValue::Text;
 use crate::tags::*;
 use crate::field::*;
 use chrono::{DateTime, Utc};
 pub use field::{Field, FieldValue};
 pub mod field;
+use std::collections::HashMap;
 
 const MSG_EXTRA_SIZE: usize = 32; // number of extra bytes of the msg_len
 const CHECKSUM_LEN: usize = 7; // the checksum tag length
@@ -20,10 +19,9 @@ pub enum FixVersion {
     Fix44
 }
 
-
 struct InnerAuth {
     sender_comp_id: String,
-    target_comp_id: String
+    target_comp_id: String,
 }
 
 #[derive(Clone)]
@@ -36,14 +34,22 @@ impl Auth {
     pub fn new(sender_comp_id: String, target_comp_id: String) -> Self {
         Self { inner: Arc::new(InnerAuth{ sender_comp_id, target_comp_id })}
     }
+
+    pub fn sender(&self) -> &str {
+        &self.inner.sender_comp_id
+    }
+
+    pub fn target(&self) -> &str {
+        &self.inner.target_comp_id
+    }
 }
 
 pub struct Message {
     msg_type: FieldValue,
     auth: Auth,
-    msg_seq_num: u64,
+    pub msg_seq_num: u64,
     body: Vec<Field>,
-    send_time: Option<DateTime<Utc>>
+    pub send_time: Option<DateTime<Utc>>
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,7 +106,8 @@ impl Message {
         let (_msg_type_tag, msg_type, rest) = Self::parse_next(rest);
 
         let mut body: Vec<Field> = Vec::new();
-        Self::parse_into(rest, &mut body);
+        let mut special_fields: HashMap<u32, String> = HashMap::new();
+        Self::parse_into(rest, &mut body, &mut special_fields);
 
         // validate checksum
         let checksum_field: Field = body.pop().unwrap();
@@ -118,19 +125,20 @@ impl Message {
             return Result::Err(DecodeError::MissingTag(CHECK_SUM));
         }
     
-        let auth: Auth = Auth::new(String::from("test"), String::from("test"));
+        let sender_comp_id = special_fields.get(&SENDER_COMP_ID).unwrap().clone();
+        let target_comp_id = special_fields.get(&TARGET_COMP_ID).unwrap().clone();
+
+        let auth: Auth = Auth::new(sender_comp_id, target_comp_id);
 
         let message: Message = Message { 
             msg_type: FieldValue::Text(msg_type.to_string()), 
-            auth: auth, 
+            auth,
             msg_seq_num: 1, 
-            body: body, 
+            body,
             send_time: Option::None 
         };
 
-        return Result::Ok(message);
-
-
+        Result::Ok(message)
     }
 
     fn parse_tag(field: &str) -> (&str, &str) {
@@ -145,11 +153,18 @@ impl Message {
     }
 
 
-    fn parse_into(raw: &str, body: &mut Vec<Field>) {
+    fn parse_into(raw: &str, body: &mut Vec<Field>, special_fields: &mut HashMap<u32, String>) {
         let (tag, value, rest) = Self::parse_next(raw);
-        body.push(Field::new(tag, value));
-        if rest.len() != 0 {
-            Self::parse_into(rest, body)
+        match tag {
+            TARGET_COMP_ID | SENDER_COMP_ID => {
+                special_fields.insert(tag, value.to_string());
+            },
+            _ =>  {
+                body.push(Field::new(tag, value));
+            }
+        }
+        if !rest.is_empty() {
+            Self::parse_into(rest, body, special_fields)
         }
     }
 
@@ -179,7 +194,7 @@ impl Message {
         Self::add_tag(&mut message, TARGET_COMP_ID, &self.auth.inner.target_comp_id);
 
         // seq num
-        Self::add_tag(&mut message, MSG_SEQ_NUM, &self.msg_seq_num);
+        Self::add_tag(&mut message, MSG_SEQ_NUM, self.msg_seq_num);
 
         // current time
         let current_time = self.get_current_time();
@@ -193,7 +208,7 @@ impl Message {
         let mut full_message: String = String::with_capacity(size + MSG_EXTRA_SIZE);
 
         Self::add_tag(&mut full_message, BEGIN_STRING, "FIX.4.2");
-        Self::add_tag(&mut full_message, BODY_LENGTH, &size);
+        Self::add_tag(&mut full_message, BODY_LENGTH, size);
 
         full_message.push_str(&message);
 
@@ -219,6 +234,13 @@ impl Message {
         time.format("%Y%m%d-%H:%M:%S%.3f").to_string()
     }
 
+    pub fn get_message_type(&self) -> String {
+        match &self.msg_type {
+            FieldValue::Number(n) => n.to_string(),
+            FieldValue::Text(s) => s.clone()
+        }
+    }
+
 
 }
 
@@ -236,11 +258,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deode_test() {
+    fn deode_test_happy() {
                       //"8=FIX.4.2|9=55|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|10=187|";
         let msg = "8=FIX.4.2\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=187\u{1}";
-        let m = Message::decode(msg);
-        println!("msg: {0}", m.unwrap());
+        let m = Message::decode(msg).unwrap();
+        println!("msg: {0}", m);
+        assert!(m.msg_seq_num == 1);
+        assert!(m.get_message_type() == "0");
+        assert!(m.auth.sender() == "sender");
+        assert!(m.auth.target() == "target");
     }
 
     #[test]
