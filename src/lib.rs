@@ -63,9 +63,9 @@ pub enum DecodeError {
 }
 
 impl Message {
-    pub fn new(msg_type: FieldValue, auth: &Auth, msg_seq_num: u64) -> Self {
+    pub fn new(msg_type: impl Into<FieldValue>, auth: &Auth, msg_seq_num: u64) -> Self {
         Self { 
-            msg_type,
+            msg_type: msg_type.into(),
             auth: auth.clone(),
             msg_seq_num,
             body: Vec::new(),
@@ -77,8 +77,8 @@ impl Message {
         self.body.push(field);
     }
 
-    pub fn add(&mut self, tag: u32, value: FieldValue) {
-        self.push(Field::new(tag, value));
+    pub fn add(&mut self, tag: u32, value: impl Into<FieldValue>) {
+        self.push(Field::new(tag, value.into()));
     }
 
     pub fn set_send_time(&mut self, send_time: DateTime<Utc>) {
@@ -180,8 +180,8 @@ impl Message {
     /// let target = String::from("target");
     /// let auth: Auth = Auth::new(sender, target);
     /// let mut seq_num: u64 = 1;
-    /// let mut msg = Message::new(HEARTBEAT.into(), &auth, seq_num);
-    /// msg.add(TEST_REQ_ID, "TEST001".into());
+    /// let mut msg = Message::new(HEARTBEAT, &auth, seq_num);
+    /// msg.add(TEST_REQ_ID, "TEST001");
     /// let wire_msg = msg.encode();
     /// ```
     pub fn encode(&self) -> String {
@@ -275,7 +275,7 @@ mod tests {
         let target = String::from("target");
         let auth: Auth = Auth::new(sender, target);
         let seq_number: u64 = 0;
-        let mut msg = Message::new(HEARTBEAT.into(), &auth, seq_number);
+        let mut msg = Message::new(HEARTBEAT, &auth, seq_number);
 
     
         let send_time: DateTime<Utc> = chrono::NaiveDateTime::parse_from_str("20270101-01:01:01.000","%Y%m%d-%H:%M:%S%.3f",).unwrap().and_utc();
@@ -283,7 +283,7 @@ mod tests {
 
         // empty
         assert_encode("8=FIX.4.2\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=187\u{1}", &msg);
-        msg.add(TEST_REQ_ID, "TEST001".into());
+        msg.add(TEST_REQ_ID, "TEST001");
 
         assert_encode("8=FIX.4.2\u{1}9=67\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}112=TEST001\u{1}10=097\u{1}", &msg);
         assert_eq!(msg.to_string(), "8=FIX.4.2|9=67|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|112=TEST001|10=097|");

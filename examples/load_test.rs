@@ -71,7 +71,7 @@ fn load2(threads: usize, n: usize) {
             let auth = Auth::new(sender, target);
             let mut seq_num: u64 = start as u64;
             for _seq in start..end {
-                let mut msg: Message = Message::new(HEARTBEAT.into(), &auth, seq_num);
+                let mut msg: Message = Message::new(HEARTBEAT, &auth, seq_num);
                 gen_message_fields(&mut msg, &mut rng);
                 //println!("message {seq} generated in {thread_idx}");
                 let wire_msg = msg.encode();

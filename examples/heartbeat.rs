@@ -4,20 +4,22 @@ use fix_protocol::tags::TEST_REQ_ID;
 
 fn main() { 
     let sender: String = String::from("SenderId");
-    let target: String = String::from("target");
+    let target: String = String::from("TargetId");
     let auth = Auth::new(sender, target);
+
     let mut msq_seq_num: u64 = 0;
-    let mut msg = Message::new(HEARTBEAT.into(), &auth, msq_seq_num);
-    msg.add(TEST_REQ_ID, "abc".into());
+    let mut msg = Message::new(HEARTBEAT, &auth, msq_seq_num);
+
+    msg.add(TEST_REQ_ID, "abc");
 
     println!("msg1: {}", msg.encode());
     msq_seq_num += 1;
     println!("msg2: {}", msg.encode());
 
     msq_seq_num += 1;
-    let mut msg2 = Message::new(HEARTBEAT.into(), &auth, msq_seq_num); // logon
+    let mut msg2 = Message::new(HEARTBEAT, &auth, msq_seq_num); // logon
     
-    msg2.add(TEST_REQ_ID, "DEF".into());
+    msg2.add(TEST_REQ_ID, "DEF");
     println!("msg2: {}", msg2.encode());
 
     let encoded = msg2.encode();

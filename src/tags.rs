@@ -1,5 +1,10 @@
 pub const TEST_REQ_ID: u32 = 112;
 
+
+pub const ENCRYP_METHOD: u32 = 98;
+pub const HEART_BT_INT: u32 = 108;
+
+
 // header fields
 
 pub const BEGIN_STRING: u32 = 8;

@@ -1,4 +1,3 @@
-
 use std::fmt;
 
 // ASCII Start of Header (SOH, 0x01) — the standard FIX wire delimiter.
