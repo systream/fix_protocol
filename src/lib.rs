@@ -1,8 +1,10 @@
 pub mod tags;
 pub mod msg_types;
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write;
 use std::sync::Arc;
+use crate::msg_types::*;
 use crate::tags::*;
 use crate::field::*;
 use chrono::{DateTime, Utc};
@@ -45,7 +47,7 @@ impl Auth {
 }
 
 pub struct Message {
-    msg_type: FieldValue,
+    msg_type: Cow<'static, str>,
     auth: Auth,
     pub msg_seq_num: u64,
     body: Vec<Field>,
@@ -63,7 +65,7 @@ pub enum DecodeError {
 }
 
 impl Message {
-    pub fn new(msg_type: impl Into<FieldValue>, auth: &Auth, msg_seq_num: u64) -> Self {
+    pub fn new(msg_type: impl Into<Cow<'static, str>>, auth: &Auth, msg_seq_num: u64) -> Self {
         Self { 
             msg_type: msg_type.into(),
             auth: auth.clone(),
@@ -78,7 +80,7 @@ impl Message {
     }
 
     pub fn add(&mut self, tag: u32, value: impl Into<FieldValue>) {
-        self.push(Field::new(tag, value.into()));
+        self.push(Field::new(tag, value));
     }
 
     pub fn set_send_time(&mut self, send_time: DateTime<Utc>) {
@@ -130,8 +132,14 @@ impl Message {
 
         let auth: Auth = Auth::new(sender_comp_id, target_comp_id);
 
+        let msg_type = match msg_type {
+            HEARTBEAT => Cow::Borrowed(HEARTBEAT),
+            LOGON => Cow::Borrowed(LOGON),
+            other => Cow::Owned(other.to_string()),
+        };
+
         let message: Message = Message { 
-            msg_type: FieldValue::Text(msg_type.to_string()), 
+            msg_type,
             auth,
             msg_seq_num: 1, 
             body,
@@ -234,13 +242,9 @@ impl Message {
         time.format("%Y%m%d-%H:%M:%S%.3f").to_string()
     }
 
-    pub fn get_message_type(&self) -> String {
-        match &self.msg_type {
-            FieldValue::Number(n) => n.to_string(),
-            FieldValue::Text(s) => s.clone()
-        }
+    pub fn get_message_type(&self) -> &str {
+        &self.msg_type
     }
-
 
 }
 

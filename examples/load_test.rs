@@ -19,13 +19,16 @@ fn main() {
     let elapsed = start_load.elapsed();
     let msgs_per_sec = pool_size as f64 / elapsed.as_secs_f64();
 
+    println!("");
+    println!("*** Load test completed ***");
     println!("Encoded {} messages in {:?}", pool_size, elapsed);
     println!("Latency:    {:?}/msg", elapsed / pool_size as u32);
     println!("Throughput: {:.0} msg/sec", msgs_per_sec);
 }
 
 fn gen_message_fields(msg: &mut Message, rng: &mut rand::prelude::ThreadRng) {
-    let number_of_fields = rng.random_range(1..30);
+    //let number_of_fields = rng.random_range(1..300);
+    let number_of_fields = 200;
 
     for _ in 1..number_of_fields {
         add_rand_msg(msg, rng);
@@ -54,18 +57,15 @@ fn cpu_core() -> usize {
 
 fn load2(threads: usize, n: usize) {
     let chunk_size = n.div_ceil(threads);
-    println!("starting {threads} threads to load {chunk_size} data");
+    println!("Starting {threads} threads to load {chunk_size} items");
     let (tx , rx) = mpsc::channel();
-    println!("Channels started");
     for thread_idx in 0..threads {
-        println!("{thread_idx} has started");
         let tx_thread: mpsc::Sender<String> = tx.clone();
         std::thread::spawn(move || {
-            println!("{thread_idx} has started working");
             let mut rng:rand::prelude::ThreadRng = rand::rng();
             let start = thread_idx * chunk_size;
             let end = start + chunk_size;
-            println!("{thread_idx} should do the {start} to {end}");
+            println!("{thread_idx} started working on item {start} to {end}");
             let sender: String = String::from("SenderId");
             let target: String = String::from("target");
             let auth = Auth::new(sender, target);
@@ -75,8 +75,8 @@ fn load2(threads: usize, n: usize) {
                 gen_message_fields(&mut msg, &mut rng);
                 //println!("message {seq} generated in {thread_idx}");
                 let wire_msg = msg.encode();
-                seq_num += 1;
                 tx_thread.send(wire_msg).unwrap();
+                seq_num += 1;
             }
         });
     }

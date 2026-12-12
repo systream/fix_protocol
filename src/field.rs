@@ -11,7 +11,7 @@ pub struct Field {
 impl Field {
     pub fn new(tag: u32, value: impl Into<FieldValue>) -> Self {
         Self { 
-            tag, 
+            tag,
             value: value.into(),
         }
     }
