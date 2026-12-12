@@ -7,12 +7,16 @@ fn main() {
     let target: String = String::from("TargetId");
     let auth = Auth::new(sender, target);
 
-    let mut msq_seq_num: u64 = 0;
+    let msq_seq_num: u64 = 0;
     let mut msg = Message::new(LOGON, &auth, msq_seq_num);
     msg.add(ENCRYP_METHOD, 0); // unencrypted
     msg.add(HEART_BT_INT, 10); // 10 sec heartbear time
     
     let encoded = msg.encode();
     println!("msg1: {}", encoded);
-    let _decoded_msg = Message::decode(&encoded).unwrap();
+    let decoded_msg = Message::decode(&encoded).unwrap();
+    match decoded_msg.get_message_type() {
+        LOGON => println!("decoded message is a logon message"),
+        _ => println!("decoded message is not a logon message")
+    }
 }
