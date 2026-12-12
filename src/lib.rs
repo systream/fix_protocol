@@ -3,6 +3,7 @@ pub mod msg_types;
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write;
+use std::os::unix::raw::off_t;
 use std::sync::Arc;
 use crate::msg_types::*;
 use crate::tags::*;
@@ -88,6 +89,13 @@ impl Message {
     }
 
     pub fn decode(raw: &str) -> Result<Message, DecodeError> {
+        match Self::decode_next(raw) {
+            Ok((msg, _mlen)) => Ok(msg),
+            Err(e) => Err(e)
+        }
+    }
+
+    pub fn decode_next(raw: &str) -> Result<(Message, usize), DecodeError> {
         if raw.is_empty() {
             return Err(DecodeError::MalformedField(String::new()));
         }
@@ -128,12 +136,16 @@ impl Message {
                     actual: msg_len,
                 })?;
 
-        if msg_len != expected_msg_len {
+        if msg_len > expected_msg_len {
             return Err(DecodeError::InvalidBodyLength {
                 expected: expected_msg_len,
                 actual: msg_len,
             });
         }
+
+        let header_size = raw.len() - rest.len();
+
+        let rest = &rest[..msg_len + CHECKSUM_LEN];
 
         // Tag 35: MsgType (must be third)
         let (msg_type_tag, msg_type, rest) = Self::parse_next(rest)?;
@@ -179,14 +191,16 @@ impl Message {
                     value: checksum_str,
                 })?;
 
-        let raw_len = raw.len() - CHECKSUM_LEN;
-        let checksum: u8 = Self::calculate_checksum(&raw.as_bytes()[..raw_len]);
+        
+        let offset = msg_len + header_size;
+        let checksum: u8 = Self::calculate_checksum(&raw.as_bytes()[..offset]);
         if checksum != checksum_field_value {
             return Err(DecodeError::InvalidChecksum {
                 expected: checksum,
                 actual: checksum_field_value,
             });
         }
+
 
         let sender_comp_id = special_fields
             .remove(&SENDER_COMP_ID)
@@ -243,13 +257,13 @@ impl Message {
             other => Cow::Owned(other.to_string()),
         };
 
-        Ok(Message {
+        Ok((Message {
             msg_type,
             auth,
             msg_seq_num,
             body,
             send_time,
-        })
+        }, header_size + msg_len + CHECKSUM_LEN))
     }
 
     fn parse_tag(field: &str) -> Result<(&str, &str), DecodeError> {
