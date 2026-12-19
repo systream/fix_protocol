@@ -1,20 +1,32 @@
 pub mod tags;
 pub mod msg_types;
+pub mod field;
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write;
-use std::os::unix::raw::off_t;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use crate::msg_types::*;
 use crate::tags::*;
 use crate::field::*;
-use chrono::{DateTime, Utc};
+use time::format_description::{self, BorrowedFormatItem};
+use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 pub use field::{Field, FieldValue};
-pub mod field;
 use std::collections::HashMap;
 
 const MSG_EXTRA_SIZE: usize = 32; // number of extra bytes of the msg_len
 const CHECKSUM_LEN: usize = 7; // the checksum tag length
+
+static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+    format_description::parse_borrowed::<2>(
+        "[year][month][day]-[hour]:[minute]:[second].[subsecond digits:3]",
+    )
+    .expect("valid FIX timestamp format")
+});
+
+static FIX_TIME_SEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+    format_description::parse_borrowed::<2>("[year][month][day]-[hour]:[minute]:[second]")
+        .expect("valid FIX timestamp format")
+});
 
 
 pub enum FixVersion {
@@ -22,12 +34,13 @@ pub enum FixVersion {
     Fix44
 }
 
+#[derive(Debug, PartialEq, Eq)]
 struct InnerAuth {
     sender_comp_id: String,
     target_comp_id: String,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Auth {
     inner: Arc<InnerAuth>
 }
@@ -47,12 +60,13 @@ impl Auth {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct Message {
     msg_type: Cow<'static, str>,
     auth: Auth,
     pub msg_seq_num: u64,
     body: Vec<Field>,
-    pub send_time: Option<DateTime<Utc>>
+    pub send_time: Option<OffsetDateTime>
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,6 +78,27 @@ pub enum DecodeError {
     InvalidChecksum { expected: u8, actual: u8 },
     InvalidBodyLength { expected: usize, actual: usize },
 }
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DecodeError::MalformedField(s) => write!(f, "malformed FIX field: {s}"),
+            DecodeError::InvalidTag(t) => write!(f, "invalid FIX tag: {t}"),
+            DecodeError::InvalidValue { tag, value } => {
+                write!(f, "invalid value for tag {tag}: {value}")
+            }
+            DecodeError::MissingTag(tag) => write!(f, "missing required FIX tag: {tag}"),
+            DecodeError::InvalidChecksum { expected, actual } => {
+                write!(f, "invalid checksum: expected {expected:03}, got {actual:03}")
+            }
+            DecodeError::InvalidBodyLength { expected, actual } => {
+                write!(f, "invalid body length: expected {expected}, got {actual}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 impl Message {
     pub fn new(msg_type: impl Into<Cow<'static, str>>, auth: &Auth, msg_seq_num: u64) -> Self {
@@ -84,15 +119,16 @@ impl Message {
         self.push(Field::new(tag, value));
     }
 
-    pub fn set_send_time(&mut self, send_time: DateTime<Utc>) {
+    pub fn set_send_time(&mut self, send_time: OffsetDateTime) {
         self.send_time = Option::Some(send_time);
     }
 
     pub fn decode(raw: &str) -> Result<Message, DecodeError> {
-        match Self::decode_next(raw) {
-            Ok((msg, _mlen)) => Ok(msg),
-            Err(e) => Err(e)
+        let (msg, mlen) = Self::decode_next(raw)?;
+        if mlen != raw.len() {
+            return Err(DecodeError::MalformedField(raw[mlen..].to_string()));
         }
+        Ok(msg)
     }
 
     pub fn decode_next(raw: &str) -> Result<(Message, usize), DecodeError> {
@@ -238,13 +274,13 @@ impl Message {
 
         let send_time = match special_fields.remove(&SENDING_TIME) {
             Some(ts) => {
-                let naive = chrono::NaiveDateTime::parse_from_str(&ts, "%Y%m%d-%H:%M:%S%.3f")
-                    .or_else(|_| chrono::NaiveDateTime::parse_from_str(&ts, "%Y%m%d-%H:%M:%S"))
+                let dt = PrimitiveDateTime::parse(&ts, &FIX_TIME_MS_FMT)
+                    .or_else(|_| PrimitiveDateTime::parse(&ts, &FIX_TIME_SEC_FMT))
                     .map_err(|_| DecodeError::InvalidValue {
                         tag: SENDING_TIME,
                         value: ts,
                     })?;
-                Some(naive.and_utc())
+                Some(dt.assume_utc())
             }
             None => None,
         };
@@ -377,12 +413,57 @@ impl Message {
     }
 
     fn get_current_time(&self) -> impl fmt::Display {
-        let time = self.send_time.unwrap_or_else(Utc::now);
-        time.format("%Y%m%d-%H:%M:%S%.3f").to_string()
+        let time = self
+            .send_time
+            .unwrap_or_else(OffsetDateTime::now_utc)
+            .to_offset(UtcOffset::UTC);
+        time.format(&FIX_TIME_MS_FMT)
+            .expect("valid FIX timestamp format")
     }
 
     pub fn get_message_type(&self) -> &str {
         &self.msg_type
+    }
+
+    pub fn auth(&self) -> &Auth {
+        &self.auth
+    }
+
+    pub fn body(&self) -> &[Field] {
+        &self.body
+    }
+
+    pub fn get_field(&self, tag: u32) -> Option<&FieldValue> {
+        self.body.iter().find(|f| f.tag == tag).map(|f| &f.value)
+    }
+
+    pub fn get_str(&self, tag: u32) -> Option<&str> {
+        self.get_field(tag).and_then(FieldValue::as_str)
+    }
+
+    pub fn get_u64(&self, tag: u32) -> Option<u64> {
+        self.get_field(tag).and_then(FieldValue::as_u64)
+    }
+
+    pub fn get_u32(&self, tag: u32) -> Option<u32> {
+        self.get_field(tag).and_then(FieldValue::as_u32)
+    }
+
+    pub fn get_bool_yn(&self, tag: u32) -> Option<bool> {
+        self.get_field(tag).and_then(FieldValue::as_bool_yn)
+    }
+
+    pub fn set_field(&mut self, tag: u32, value: impl Into<FieldValue>) {
+        let value = value.into();
+        if let Some(existing) = self.body.iter_mut().find(|f| f.tag == tag) {
+            existing.value = value;
+        } else {
+            self.body.push(Field::new(tag, value));
+        }
+    }
+
+    pub fn remove_field(&mut self, tag: u32) {
+        self.body.retain(|f| f.tag != tag);
     }
 
 }
@@ -429,12 +510,12 @@ mod tests {
         let seq_number: u64 = 0;
         let mut msg = Message::new(HEARTBEAT, &auth, seq_number);
 
-        let send_time: DateTime<Utc> = chrono::NaiveDateTime::parse_from_str(
+        let send_time: OffsetDateTime = PrimitiveDateTime::parse(
             "20270101-01:01:01.000",
-            "%Y%m%d-%H:%M:%S%.3f",
+            &FIX_TIME_MS_FMT,
         )
         .unwrap()
-        .and_utc();
+        .assume_utc();
         msg.set_send_time(send_time);
 
         // empty
@@ -456,12 +537,12 @@ mod tests {
     fn roundtrip_custom_msg_type_max_seq_and_equals_in_value() {
         let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
         let mut msg = Message::new("AE", &auth, u64::MAX);
-        let send_time = chrono::NaiveDateTime::parse_from_str(
+        let send_time = PrimitiveDateTime::parse(
             "20270101-12:34:56.789",
-            "%Y%m%d-%H:%M:%S%.3f",
+            &FIX_TIME_MS_FMT,
         )
         .unwrap()
-        .and_utc();
+        .assume_utc();
         msg.set_send_time(send_time);
         msg.add(58, "key=val=123");
         msg.add(38, 1000u32);
@@ -480,12 +561,12 @@ mod tests {
     fn roundtrip_utf8_and_empty_body_value() {
         let auth = Auth::new("S".into(), "T".into());
         let mut msg = Message::new(LOGON, &auth, 42);
-        let send_time = chrono::NaiveDateTime::parse_from_str(
+        let send_time = PrimitiveDateTime::parse(
             "20270101-01:01:01.000",
-            "%Y%m%d-%H:%M:%S%.3f",
+            &FIX_TIME_MS_FMT,
         )
         .unwrap()
-        .and_utc();
+        .assume_utc();
         msg.set_send_time(send_time);
         msg.add(58, "árvíztűrő 🚀");
         msg.add(TEST_REQ_ID, "");

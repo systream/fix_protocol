@@ -1,4 +1,10 @@
+pub const BEGIN_SEQ_NO: u32 = 7;
+pub const END_SEQ_NO: u32 = 16;
+pub const NEW_SEQ_NO: u32 = 36;
+pub const TEXT: u32 = 58;
 pub const TEST_REQ_ID: u32 = 112;
+pub const GAP_FILL_FLAG: u32 = 123;
+pub const RESET_SEQ_NUM_FLAG: u32 = 141;
 
 
 pub const ENCRYP_METHOD: u32 = 98;
