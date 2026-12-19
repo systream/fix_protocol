@@ -1,37 +1,95 @@
 pub mod tags;
 pub mod msg_types;
 pub mod field;
+pub mod dictionary;
+pub mod validator;
+pub mod message_ref;
+pub mod fast_validator;
+pub mod fix44;
+mod wire;
+
+pub use dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, MessageSpec, SectionSpec, SpecError};
+pub use fast_validator::FastValidator;
+pub use message_ref::{DecodeScratch, FieldRef, MessageRef};
+pub use validator::{Section, ValidationConfig, ValidationError, Validator};
 use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Write;
 use std::sync::{Arc, LazyLock};
-use crate::msg_types::*;
+use crate::wire::{
+    Scanner, is_valid_utc_timestamp, parse_frame_header, scan_canonical_header, scan_msg_type,
+    scan_simple_field, validate_fast_checksum, with_scratch,
+};
+use crate::message_ref::parse_ascii_u64;
 use crate::tags::*;
 use crate::field::*;
 use time::format_description::{self, BorrowedFormatItem};
-use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
-pub use field::{Field, FieldValue};
-use std::collections::HashMap;
+use time::{OffsetDateTime, UtcOffset};
+pub use field::{Field, FieldValue, FixFloat, FixTimestamp};
 
 const MSG_EXTRA_SIZE: usize = 32; // number of extra bytes of the msg_len
-const CHECKSUM_LEN: usize = 7; // the checksum tag length
+pub(crate) const CHECKSUM_LEN: usize = 7; // the checksum tag length
 
-static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+pub(crate) static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
     format_description::parse_borrowed::<2>(
         "[year][month][day]-[hour]:[minute]:[second].[subsecond digits:3]",
     )
     .expect("valid FIX timestamp format")
 });
 
-static FIX_TIME_SEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+pub(crate) static FIX_TIME_SEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
     format_description::parse_borrowed::<2>("[year][month][day]-[hour]:[minute]:[second]")
         .expect("valid FIX timestamp format")
 });
 
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixVersion {
+    Fix40,
+    Fix41,
     Fix42,
-    Fix44
+    Fix43,
+    Fix44,
+    FixT11,
+    Custom(String),
+}
+
+impl FixVersion {
+    pub fn as_str(&self) -> &str {
+        match self {
+            FixVersion::Fix40 => "FIX.4.0",
+            FixVersion::Fix41 => "FIX.4.1",
+            FixVersion::Fix42 => "FIX.4.2",
+            FixVersion::Fix43 => "FIX.4.3",
+            FixVersion::Fix44 => "FIX.4.4",
+            FixVersion::FixT11 => "FIXT.1.1",
+            FixVersion::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn from_begin_string(s: &str) -> Self {
+        match s {
+            "FIX.4.0" => FixVersion::Fix40,
+            "FIX.4.1" => FixVersion::Fix41,
+            "FIX.4.2" => FixVersion::Fix42,
+            "FIX.4.3" => FixVersion::Fix43,
+            "FIX.4.4" => FixVersion::Fix44,
+            "FIXT.1.1" => FixVersion::FixT11,
+            other => FixVersion::Custom(other.to_string()),
+        }
+    }
+}
+
+impl fmt::Display for FixVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<&str> for FixVersion {
+    fn from(s: &str) -> Self {
+        Self::from_begin_string(s)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -62,6 +120,7 @@ impl Auth {
 
 #[derive(Debug, Clone)]
 pub struct Message {
+    version: FixVersion,
     msg_type: Cow<'static, str>,
     auth: Auth,
     pub msg_seq_num: u64,
@@ -102,13 +161,53 @@ impl std::error::Error for DecodeError {}
 
 impl Message {
     pub fn new(msg_type: impl Into<Cow<'static, str>>, auth: &Auth, msg_seq_num: u64) -> Self {
-        Self { 
+        Self::with_version(FixVersion::Fix42, msg_type, auth, msg_seq_num)
+    }
+
+    pub fn with_version(
+        version: FixVersion,
+        msg_type: impl Into<Cow<'static, str>>,
+        auth: &Auth,
+        msg_seq_num: u64,
+    ) -> Self {
+        Self {
+            version,
             msg_type: msg_type.into(),
             auth: auth.clone(),
             msg_seq_num,
             body: Vec::new(),
-            send_time: Option::None
+            send_time: Option::None,
         }
+    }
+
+    pub(crate) fn from_parts(
+        version: FixVersion,
+        msg_type: Cow<'static, str>,
+        auth: Auth,
+        msg_seq_num: u64,
+        body: Vec<Field>,
+        send_time: Option<OffsetDateTime>,
+    ) -> Self {
+        Self {
+            version,
+            msg_type,
+            auth,
+            msg_seq_num,
+            body,
+            send_time,
+        }
+    }
+
+    pub fn version(&self) -> &FixVersion {
+        &self.version
+    }
+
+    pub fn begin_string(&self) -> &str {
+        self.version.as_str()
+    }
+
+    pub fn set_version(&mut self, version: FixVersion) {
+        self.version = version;
     }
 
     pub fn push(&mut self, field: Field) {
@@ -131,184 +230,161 @@ impl Message {
         Ok(msg)
     }
 
-    pub fn decode_next(raw: &str) -> Result<(Message, usize), DecodeError> {
-        if raw.is_empty() {
-            return Err(DecodeError::MalformedField(String::new()));
-        }
+    pub fn decode_with_validator(
+        raw: &str,
+        validator: &Validator,
+    ) -> Result<Message, ValidationError> {
+        validator.decode(raw)
+    }
 
-        // Tag 8: BeginString (must be first)
-        let (version_tag, version_value, rest) = Self::parse_next(raw)?;
-        if version_tag != BEGIN_STRING {
-            return Err(DecodeError::MissingTag(BEGIN_STRING));
-        }
-        if version_value.is_empty() {
-            return Err(DecodeError::InvalidValue {
-                tag: BEGIN_STRING,
-                value: version_value.to_string(),
-            });
-        }
+    pub fn decode_next_with_validator(
+        raw: &str,
+        validator: &Validator,
+    ) -> Result<(Message, usize), ValidationError> {
+        validator.decode_next(raw)
+    }
 
-        // Tag 9: BodyLength (must be second)
-        let (msg_len_tag, msg_len_str, rest) = Self::parse_next(rest)?;
-        if msg_len_tag != BODY_LENGTH {
-            return Err(DecodeError::MissingTag(BODY_LENGTH));
+    /// Zero-copy unvalidated decode of a single complete FIX message into [`MessageRef`].
+    #[inline]
+    pub fn decode_ref<'a>(
+        raw: &'a str,
+        scratch: &'a mut DecodeScratch,
+    ) -> Result<MessageRef<'a>, DecodeError> {
+        let (msg, mlen) = Self::decode_next_ref(raw, scratch)?;
+        if mlen != raw.len() {
+            return Err(DecodeError::MalformedField(raw[mlen..].to_string()));
         }
-        if msg_len_str.is_empty() || !msg_len_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
-                tag: BODY_LENGTH,
-                value: msg_len_str.to_string(),
-            });
-        }
-        let msg_len: usize = msg_len_str.parse().map_err(|_| DecodeError::InvalidValue {
-            tag: BODY_LENGTH,
-            value: msg_len_str.to_string(),
-        })?;
+        Ok(msg)
+    }
 
-        let expected_msg_len =
-            rest.len()
-                .checked_sub(CHECKSUM_LEN)
-                .ok_or(DecodeError::InvalidBodyLength {
-                    expected: rest.len(),
-                    actual: msg_len,
-                })?;
-
-        if msg_len > expected_msg_len {
-            return Err(DecodeError::InvalidBodyLength {
-                expected: expected_msg_len,
-                actual: msg_len,
-            });
-        }
-
-        let header_size = raw.len() - rest.len();
-
-        let rest = &rest[..msg_len + CHECKSUM_LEN];
+    /// Zero-copy unvalidated decode of the next FIX message from a stream buffer into [`MessageRef`].
+    pub fn decode_next_ref<'a>(
+        raw: &'a str,
+        scratch: &'a mut DecodeScratch,
+    ) -> Result<(MessageRef<'a>, usize), DecodeError> {
+        let frame = parse_frame_header(raw)?;
+        let bytes = raw.as_bytes();
 
         // Tag 35: MsgType (must be third)
-        let (msg_type_tag, msg_type, rest) = Self::parse_next(rest)?;
-        if msg_type_tag != MSG_TYPE {
-            return Err(DecodeError::MissingTag(MSG_TYPE));
+        let (msg_type, pos) = scan_msg_type(raw, bytes, frame.header_size, frame.total_len)?;
+
+        // Fast path: standard 7-byte checksum trailer `10=xxx\x01` right at `body_end`.
+        let (scan_end, fast_checksum_ok) =
+            match validate_fast_checksum(raw, bytes, frame.body_end, frame.total_len) {
+                Some(Ok(())) => (frame.body_end, true),
+                Some(Err(e)) => return Err(e),
+                None => (frame.total_len, false),
+            };
+
+        scratch.clear();
+        let mut scanner = Scanner::new(raw, pos, scan_end);
+        let hdr = scan_canonical_header(&mut scanner, true);
+        let mut pos = scanner.pos;
+        let mut sender_comp_id = hdr.sender_comp_id;
+        let mut target_comp_id = hdr.target_comp_id;
+        let msg_seq_num = hdr.msg_seq_num;
+        let mut seq_num_slice: Option<&'a str> = None;
+        let mut sending_time_slice = hdr.sending_time_raw;
+        let sending_time_validated = sending_time_slice.is_some();
+
+        while pos < scan_end {
+            let (tag, val_start, val_end, next_pos) = scan_simple_field(raw, pos, scan_end)?;
+            pos = next_pos;
+            match tag {
+                SENDER_COMP_ID if sender_comp_id.is_none() => {
+                    sender_comp_id = Some(&raw[val_start..val_end]);
+                }
+                TARGET_COMP_ID if target_comp_id.is_none() => {
+                    target_comp_id = Some(&raw[val_start..val_end]);
+                }
+                MSG_SEQ_NUM if msg_seq_num.is_none() && seq_num_slice.is_none() => {
+                    seq_num_slice = Some(&raw[val_start..val_end]);
+                }
+                SENDING_TIME if sending_time_slice.is_none() => {
+                    sending_time_slice = Some(&raw[val_start..val_end]);
+                }
+                _ => {
+                    scratch.push(tag, val_start, val_end);
+                }
+            }
         }
-        if msg_type.is_empty() {
+
+        // Slow checksum error path (short checksum like `10=7\x01` or missing tag 10).
+        if !fast_checksum_ok {
+            let last = scratch.spans.pop().ok_or(DecodeError::MissingTag(CHECK_SUM))?;
+            if last.tag != CHECK_SUM {
+                return Err(DecodeError::MissingTag(CHECK_SUM));
+            }
             return Err(DecodeError::InvalidValue {
-                tag: MSG_TYPE,
+                tag: CHECK_SUM,
+                value: raw[last.start as usize..last.end as usize].to_string(),
+            });
+        }
+
+        let sender_comp_id = sender_comp_id.ok_or(DecodeError::MissingTag(SENDER_COMP_ID))?;
+        if sender_comp_id.is_empty() {
+            return Err(DecodeError::InvalidValue {
+                tag: SENDER_COMP_ID,
                 value: String::new(),
             });
         }
 
-        let mut body: Vec<Field> = Vec::new();
-        let mut special_fields: HashMap<u32, String> = HashMap::new();
-        Self::parse_into(rest, &mut body, &mut special_fields)?;
-
-        // Validate checksum (must be last field, 3 ASCII digits 000..=255)
-        let checksum_field = body.pop().ok_or(DecodeError::MissingTag(CHECK_SUM))?;
-        if checksum_field.tag != CHECK_SUM {
-            return Err(DecodeError::MissingTag(CHECK_SUM));
-        }
-        let checksum_str = match checksum_field.value {
-            FieldValue::Text(s) => s,
-            FieldValue::Number(n) => {
-                return Err(DecodeError::InvalidValue {
-                    tag: CHECK_SUM,
-                    value: n.to_string(),
-                });
-            }
-        };
-        if checksum_str.len() != 3 || !checksum_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
-                tag: CHECK_SUM,
-                value: checksum_str,
-            });
-        }
-        let checksum_field_value: u8 =
-            checksum_str
-                .parse()
-                .map_err(|_| DecodeError::InvalidValue {
-                    tag: CHECK_SUM,
-                    value: checksum_str,
-                })?;
-
-        
-        let offset = msg_len + header_size;
-        let checksum: u8 = Self::calculate_checksum(&raw.as_bytes()[..offset]);
-        if checksum != checksum_field_value {
-            return Err(DecodeError::InvalidChecksum {
-                expected: checksum,
-                actual: checksum_field_value,
-            });
-        }
-
-
-        let sender_comp_id = special_fields
-            .remove(&SENDER_COMP_ID)
-            .ok_or(DecodeError::MissingTag(SENDER_COMP_ID))?;
-        if sender_comp_id.is_empty() {
-            return Err(DecodeError::InvalidValue {
-                tag: SENDER_COMP_ID,
-                value: sender_comp_id,
-            });
-        }
-
-        let target_comp_id = special_fields
-            .remove(&TARGET_COMP_ID)
-            .ok_or(DecodeError::MissingTag(TARGET_COMP_ID))?;
+        let target_comp_id = target_comp_id.ok_or(DecodeError::MissingTag(TARGET_COMP_ID))?;
         if target_comp_id.is_empty() {
             return Err(DecodeError::InvalidValue {
                 tag: TARGET_COMP_ID,
-                value: target_comp_id,
+                value: String::new(),
             });
         }
 
-        let seq_num_str = special_fields
-            .remove(&MSG_SEQ_NUM)
-            .ok_or(DecodeError::MissingTag(MSG_SEQ_NUM))?;
-        if seq_num_str.is_empty() || !seq_num_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
-                tag: MSG_SEQ_NUM,
-                value: seq_num_str,
-            });
-        }
-        let msg_seq_num: u64 = seq_num_str.parse().map_err(|_| DecodeError::InvalidValue {
-            tag: MSG_SEQ_NUM,
-            value: seq_num_str,
-        })?;
-
-        let send_time = match special_fields.remove(&SENDING_TIME) {
-            Some(ts) => {
-                let dt = PrimitiveDateTime::parse(&ts, &FIX_TIME_MS_FMT)
-                    .or_else(|_| PrimitiveDateTime::parse(&ts, &FIX_TIME_SEC_FMT))
-                    .map_err(|_| DecodeError::InvalidValue {
-                        tag: SENDING_TIME,
-                        value: ts,
-                    })?;
-                Some(dt.assume_utc())
+        let msg_seq_num = match msg_seq_num {
+            Some(seq) => seq,
+            None => {
+                let seq_str = seq_num_slice.ok_or(DecodeError::MissingTag(MSG_SEQ_NUM))?;
+                parse_ascii_u64(seq_str.as_bytes()).ok_or_else(|| DecodeError::InvalidValue {
+                    tag: MSG_SEQ_NUM,
+                    value: seq_str.to_string(),
+                })?
             }
-            None => None,
         };
 
-        let auth: Auth = Auth::new(sender_comp_id, target_comp_id);
+        if !sending_time_validated
+            && let Some(ts) = sending_time_slice
+            && !is_valid_utc_timestamp(ts.as_bytes())
+        {
+            return Err(DecodeError::InvalidValue {
+                tag: SENDING_TIME,
+                value: ts.to_string(),
+            });
+        }
 
-        let msg_type = match msg_type {
-            HEARTBEAT => Cow::Borrowed(HEARTBEAT),
-            LOGON => Cow::Borrowed(LOGON),
-            other => Cow::Owned(other.to_string()),
-        };
-
-        Ok((Message {
+        let msg_ref = MessageRef::new(
+            raw,
+            frame.begin_string,
             msg_type,
-            auth,
+            sender_comp_id,
+            target_comp_id,
             msg_seq_num,
-            body,
-            send_time,
-        }, header_size + msg_len + CHECKSUM_LEN))
+            sending_time_slice,
+            &scratch.spans,
+        );
+        Ok((msg_ref, frame.total_len))
     }
 
-    fn parse_tag(field: &str) -> Result<(&str, &str), DecodeError> {
+    pub fn decode_next(raw: &str) -> Result<(Message, usize), DecodeError> {
+        with_scratch(|scratch| {
+            let (msg_ref, consumed) = Self::decode_next_ref(raw, scratch)?;
+            Ok((msg_ref.to_owned_message(), consumed))
+        })
+    }
+
+    pub(crate) fn parse_tag(field: &str) -> Result<(&str, &str), DecodeError> {
         field
             .split_once('=')
             .ok_or_else(|| DecodeError::MalformedField(field.to_string()))
     }
 
-    fn parse_next(raw: &str) -> Result<(u32, &str, &str), DecodeError> {
+    pub(crate) fn parse_next(raw: &str) -> Result<(u32, &str, &str), DecodeError> {
         let (field, rest) = raw
             .split_once(SEPARATOR)
             .ok_or_else(|| DecodeError::MalformedField(raw.to_string()))?;
@@ -323,32 +399,6 @@ impl Message {
             return Err(DecodeError::InvalidTag(tag.to_string()));
         }
         Ok((tag_num, value, rest))
-    }
-
-    fn parse_into(
-        mut raw: &str,
-        body: &mut Vec<Field>,
-        special_fields: &mut HashMap<u32, String>,
-    ) -> Result<(), DecodeError> {
-        while !raw.is_empty() {
-            let (tag, value, rest) = Self::parse_next(raw)?;
-            match tag {
-                TARGET_COMP_ID | SENDER_COMP_ID | MSG_SEQ_NUM | SENDING_TIME => {
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        special_fields.entry(tag)
-                    {
-                        entry.insert(value.to_string());
-                    } else {
-                        body.push(Field::new(tag, value));
-                    }
-                }
-                _ => {
-                    body.push(Field::new(tag, value));
-                }
-            }
-            raw = rest;
-        }
-        Ok(())
     }
 
 
@@ -390,7 +440,7 @@ impl Message {
         let size: usize = message.len();
         let mut full_message: String = String::with_capacity(size + MSG_EXTRA_SIZE);
 
-        Self::add_tag(&mut full_message, BEGIN_STRING, "FIX.4.2");
+        Self::add_tag(&mut full_message, BEGIN_STRING, self.version.as_str());
         Self::add_tag(&mut full_message, BODY_LENGTH, size);
 
         full_message.push_str(&message);
@@ -400,12 +450,18 @@ impl Message {
         full_message
     }
 
-    fn calculate_checksum(msg: &[u8]) -> u8 {
-        let mut checksum: u8 = 0;
-        for byte in msg {
-            checksum = checksum.wrapping_add(*byte);
+    #[inline]
+    pub(crate) fn calculate_checksum(msg: &[u8]) -> u8 {
+        let (chunks, rem) = msg.as_chunks::<16>();
+        let mut acc = [0u8; 16];
+        for chunk in chunks {
+            for i in 0..16 {
+                acc[i] = acc[i].wrapping_add(chunk[i]);
+            }
         }
-        checksum
+        acc.into_iter()
+            .chain(rem.iter().copied())
+            .fold(0u8, u8::wrapping_add)
     }
 
     fn add_tag(message: &mut String, field: u32, value: impl fmt::Display) {
@@ -478,6 +534,7 @@ impl fmt::Display for Message {
 #[cfg(test)]
 mod tests {
     use crate::msg_types::{HEARTBEAT, LOGON};
+    use time::PrimitiveDateTime;
 
     use super::*;
 

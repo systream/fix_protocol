@@ -28,7 +28,7 @@ fn main() {
 
 fn gen_message_fields(msg: &mut Message, rng: &mut rand::prelude::ThreadRng) {
     //let number_of_fields = rng.random_range(1..300);
-    let number_of_fields = 200;
+    let number_of_fields = 100;
 
     for _ in 1..number_of_fields {
         add_rand_msg(msg, rng);
