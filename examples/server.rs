@@ -24,6 +24,7 @@ async fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
     let mut acc = String::new();
     let mut messages_received: u64 = 0;
     let start_load = Instant::now();
+    let mut expected_msg_num = 1;
     loop {
         let bytes_read = stream.read(&mut buffer).await?;
         if bytes_read == 0 {
@@ -49,7 +50,12 @@ async fn handle_client(mut stream: TcpStream) -> std::io::Result<()> {
                     acc.drain(..mlen);
                     //println!("!* Decoded message: {0}", message);
                     //println!("");
-                    print!(".");
+                    //print!(".");
+                    if expected_msg_num != message.msg_seq_num {
+                        println!("Got {0} expected: {1}", message.msg_seq_num, expected_msg_num);
+                        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Not expected seq num"));
+                    }
+                    expected_msg_num = message.msg_seq_num+1;
                     messages_received += 1;
                 },
                 Err(e) => { 

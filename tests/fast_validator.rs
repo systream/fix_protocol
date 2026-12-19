@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
 use fix_protocol::fix44::{
-    EncryptMethod, ExecInst, Heartbeat, Logon, LogonRequired, NewOrderSingle,
-    NewOrderSingleRequired, NoPartyIDsEntry, NoPartySubIDsEntry, OrdType, PartyIDSource, PartyRole,
-    PartySubIDType, Side,
+    CL_ORD_ID, CURRENCY, ENCRYPT_METHOD, EXEC_INST, EncryptMethod, ExecInst, HEART_BT_INT,
+    Heartbeat, Logon, NO_PARTY_IDS, NO_PARTY_SUB_IDS, NewOrderSingle, NoPartyIDsEntry,
+    NoPartySubIDsEntry, ORD_TYPE, ORDER_QTY, OrdType, PARTY_ID, PARTY_ID_SOURCE, PARTY_ROLE,
+    PARTY_SUB_ID, PARTY_SUB_ID_TYPE, PRICE, PartyIDSource, PartyRole, PartySubIDType, RAW_DATA,
+    SIDE, SYMBOL, Side, TEST_REQ_ID, TRANSACT_TIME,
 };
 use fix_protocol::{
     Auth, DecodeError, DecodeScratch, Dictionary, FastValidator, FixVersion, Section,
@@ -32,32 +34,33 @@ fn fast_validator_matches_runtime_validator_on_complex_valid_messages() {
     let mut scratch = DecodeScratch::with_capacity(64);
 
     let auth = Auth::new("BUYER".into(), "VENUE".into());
-    let order_wire = NewOrderSingle::new(NewOrderSingleRequired {
-        cl_ord_id: "ORD-777".into(),
-        side: Side::Buy,
-        transact_time: "20261219-12:00:00.123456".into(),
-        ord_type: OrdType::Limit,
-    })
-    .with_symbol("AAPL")
-    .with_order_qty(250)
-    .with_price(185.25)
-    .with_currency("USD")
-    .with_exec_inst([ExecInst::NotHeld, ExecInst::Work])
-    .add_no_party_ids(
-        NoPartyIDsEntry::new()
-            .with_party_id("TRADER1")
-            .with_party_id_source(PartyIDSource::Proprietary)
-            .with_party_role(PartyRole::ExecutingTrader)
-            .with_raw_field(9001, "IN_GROUP")
-            .add_no_party_sub_ids(
-                NoPartySubIDsEntry::new()
-                    .with_party_sub_id("SUB1")
-                    .with_party_sub_id_type(PartySubIDType::Firm),
-            ),
-    )
-    .with_raw_field(9002, "IN_BODY")
-    .into_message(&auth, 42)
-    .encode();
+    let order_wire = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-777")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261219-12:00:00.123456")
+        .with(ORD_TYPE, OrdType::Limit)
+        .with(SYMBOL, "AAPL")
+        .with(ORDER_QTY, 250)
+        .with(PRICE, 185.25)
+        .with(CURRENCY, "USD")
+        .with(EXEC_INST, [ExecInst::NotHeld, ExecInst::Work])
+        .add(
+            NO_PARTY_IDS,
+            NoPartyIDsEntry::new()
+                .with(PARTY_ID, "TRADER1")
+                .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+                .with(PARTY_ROLE, PartyRole::ExecutingTrader)
+                .with_raw_field(9001, "IN_GROUP")
+                .add(
+                    NO_PARTY_SUB_IDS,
+                    NoPartySubIDsEntry::new()
+                        .with(PARTY_SUB_ID, "SUB1")
+                        .with(PARTY_SUB_ID_TYPE, PartySubIDType::Firm),
+                ),
+        )
+        .with_raw_field(9002, "IN_BODY")
+        .into_message(&auth, 42)
+        .encode();
 
     let rt_msg = rt.decode(&order_wire).expect("runtime valid");
     let fast_ref = fast
@@ -89,13 +92,12 @@ fn fast_validator_handles_embedded_soh_data_fields_and_header_groups() {
 
     let auth = Auth::new("CLIENT".into(), "SERVER".into());
     let payload = "A\x01B=C\x01D";
-    let wire = Logon::new(LogonRequired {
-        encrypt_method: EncryptMethod::None,
-        heart_bt_int: 30,
-    })
-    .with_raw_data(payload)
-    .into_message(&auth, 1)
-    .encode();
+    let wire = Logon::new()
+        .with(ENCRYPT_METHOD, EncryptMethod::None)
+        .with(HEART_BT_INT, 30)
+        .with(RAW_DATA, payload)
+        .into_message(&auth, 1)
+        .encode();
 
     let msg_ref = fast
         .decode_ref(&wire, &mut scratch)
@@ -123,7 +125,7 @@ fn fast_validator_streaming_loop_reuses_scratch_zero_lifetime_friction() {
     for seq in 1..=5 {
         acc.push_str(
             &Heartbeat::new()
-                .with_test_req_id(format!("T{seq}"))
+                .with(TEST_REQ_ID, format!("T{seq}"))
                 .into_message(&auth, seq)
                 .encode(),
         );

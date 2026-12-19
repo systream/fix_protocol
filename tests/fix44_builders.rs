@@ -3,11 +3,14 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 
 use fix_protocol::fix44::{
-    EncryptMethod, ExecInst, Heartbeat, InstrmtMDReqGrpNoRelatedSymEntry, Logon, LogonRequired,
-    MDEntryType, MarketDataRequest, MarketDataRequestRequired, NewOrderSingle,
-    NewOrderSingleRequired, NoMDEntryTypesEntry, NoMDEntryTypesEntryRequired, NoPartyIDsEntry,
-    NoPartySubIDsEntry, OrdType, PartyIDSource, PartyRole, PartySubIDType, Side,
-    SubscriptionRequestType,
+    CL_ORD_ID, COUNTRY_OF_ISSUE, CURRENCY, ENCRYPT_METHOD, EXEC_INST, EncryptMethod, ExecInst,
+    HEART_BT_INT, Heartbeat, InstrmtMDReqGrpNoRelatedSymEntry, Logon, MARKET_DEPTH, MD_ENTRY_TYPE,
+    MD_REQ_ID, MDEntryType, MarketDataRequest, NO_MD_ENTRY_TYPES, NO_PARTY_IDS, NO_PARTY_SUB_IDS,
+    NO_RELATED_SYM, NewOrderSingle, NoMDEntryTypesEntry, NoPartyIDsEntry, NoPartySubIDsEntry,
+    ORD_TYPE, ORDER_QTY, OrdType, PARTY_ID, PARTY_ID_SOURCE, PARTY_ROLE, PARTY_SUB_ID,
+    PARTY_SUB_ID_TYPE, PRICE, PartyIDSource, PartyRole, PartySubIDType, RAW_DATA,
+    RESET_SEQ_NUM_FLAG, SECURITY_EXCHANGE, SIDE, SUBSCRIPTION_REQUEST_TYPE, SYMBOL, Side,
+    SubscriptionRequestType, TEST_REQ_ID, TRANSACT_TIME,
 };
 use fix_protocol::{Auth, Dictionary, FixVersion, ValidationConfig, Validator};
 
@@ -26,7 +29,7 @@ fn typed_heartbeat_and_logon_with_auto_data_length() {
 
     // Heartbeat has 0 required body fields -> `Heartbeat::new()`
     let hb_wire = Heartbeat::new()
-        .with_test_req_id("PING-1")
+        .with(TEST_REQ_ID, "PING-1")
         .into_message(&auth, 1)
         .encode();
     let hb = validator.decode(&hb_wire).expect("valid FIX 4.4 Heartbeat");
@@ -34,17 +37,16 @@ fn typed_heartbeat_and_logon_with_auto_data_length() {
     assert_eq!(hb.get_message_type(), "0");
     assert_eq!(hb.get_str(112), Some("PING-1"));
 
-    // Logon requires EncryptMethod (98) and HeartBtInt (108).
-    // Setting `.with_raw_data(...)` automatically emits RawDataLength (95) right before RawData (96).
+    // Logon requires EncryptMethod (98) and HeartBtInt (108), settable in any order.
+    // Setting `.with(RAW_DATA, ...)` automatically emits RawDataLength (95) right before RawData (96).
     let raw_payload = "A\x01B=C\x01D";
-    let logon_wire = Logon::new(LogonRequired {
-        encrypt_method: EncryptMethod::None,
-        heart_bt_int: 30,
-    })
-    .with_reset_seq_num_flag(true)
-    .with_raw_data(raw_payload)
-    .into_message(&auth, 2)
-    .encode();
+    let logon_wire = Logon::new()
+        .with(HEART_BT_INT, 30)
+        .with(ENCRYPT_METHOD, EncryptMethod::None)
+        .with(RESET_SEQ_NUM_FLAG, true)
+        .with(RAW_DATA, raw_payload)
+        .into_message(&auth, 2)
+        .encode();
 
     let logon = validator.decode(&logon_wire).expect("valid FIX 4.4 Logon");
     assert_eq!(logon.get_message_type(), "A");
@@ -60,44 +62,45 @@ fn typed_new_order_single_with_nested_groups_enums_and_raw_field() {
     let validator = strict_validator();
     let auth = Auth::new("BUYER".into(), "VENUE".into());
 
-    // Deliberately call `.with_*()` in reverse order inside NoPartyIDsEntry to verify
+    // Deliberately call `.with(...)` in reverse order inside NoPartyIDsEntry to verify
     // generated code still emits delimiter tag 448 (PartyID) first in XML order.
     let party1 = NoPartyIDsEntry::new()
-        .with_party_role(PartyRole::ExecutingTrader)
-        .with_party_id_source(PartyIDSource::Proprietary)
-        .with_party_id("TRADER1")
-        .add_no_party_sub_ids(
+        .with(PARTY_ROLE, PartyRole::ExecutingTrader)
+        .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+        .with(PARTY_ID, "TRADER1")
+        .add(
+            NO_PARTY_SUB_IDS,
             NoPartySubIDsEntry::new()
-                .with_party_sub_id_type(PartySubIDType::Firm)
-                .with_party_sub_id("SUB-A"),
+                .with(PARTY_SUB_ID_TYPE, PartySubIDType::Firm)
+                .with(PARTY_SUB_ID, "SUB-A"),
         )
-        .add_no_party_sub_ids(
+        .add(
+            NO_PARTY_SUB_IDS,
             NoPartySubIDsEntry::new()
-                .with_party_sub_id_type(PartySubIDType::Person)
-                .with_party_sub_id("SUB-B"),
+                .with(PARTY_SUB_ID_TYPE, PartySubIDType::Person)
+                .with(PARTY_SUB_ID, "SUB-B"),
         );
 
     let party2 = NoPartyIDsEntry::new()
-        .with_party_id("FIRM1")
-        .with_party_id_source(PartyIDSource::Proprietary)
-        .with_party_role(PartyRole::ExecutingFirm);
+        .with(PARTY_ID, "FIRM1")
+        .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+        .with(PARTY_ROLE, PartyRole::ExecutingFirm);
 
-    let order_msg = NewOrderSingle::new(NewOrderSingleRequired {
-        cl_ord_id: "ORD-001".into(),
-        side: Side::Buy,
-        transact_time: OffsetDateTime::now_utc().into(),
-        ord_type: OrdType::Limit,
-    })
-    .with_symbol("AAPL")
-    .with_order_qty(100)
-    .with_price(185.25)
-    .with_currency("USD")
-    .with_security_exchange("XNAS")
-    .with_country_of_issue("US")
-    .with_exec_inst([ExecInst::NotHeld, ExecInst::Work])
-    .with_no_party_ids([party1, party2])
-    .with_raw_field(9001, "BROKER_CUSTOM")
-    .into_message(&auth, 42);
+    let order_msg = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-001")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, OffsetDateTime::now_utc())
+        .with(ORD_TYPE, OrdType::Limit)
+        .with(SYMBOL, "AAPL")
+        .with(ORDER_QTY, 100)
+        .with(PRICE, 185.25)
+        .with(CURRENCY, "USD")
+        .with(SECURITY_EXCHANGE, "XNAS")
+        .with(COUNTRY_OF_ISSUE, "US")
+        .with(EXEC_INST, [ExecInst::NotHeld, ExecInst::Work])
+        .with(NO_PARTY_IDS, [party1, party2])
+        .with_raw_field(9001, "BROKER_CUSTOM")
+        .into_message(&auth, 42);
 
     let wire = order_msg.encode();
     let decoded = validator
@@ -117,24 +120,29 @@ fn typed_market_data_request_with_required_repeating_groups() {
     let validator = strict_validator();
     let auth = Auth::new("SUBSCRIBER".into(), "FEED".into());
 
-    let md_req = MarketDataRequest::new(MarketDataRequestRequired {
-        md_req_id: "MD-1".into(),
-        subscription_request_type: SubscriptionRequestType::SnapshotAndUpdates,
-        market_depth: 0,
-        no_md_entry_types: vec![
-            NoMDEntryTypesEntry::new(NoMDEntryTypesEntryRequired {
-                md_entry_type: MDEntryType::Bid,
-            }),
-            NoMDEntryTypesEntry::new(NoMDEntryTypesEntryRequired {
-                md_entry_type: MDEntryType::Offer,
-            }),
-        ],
-        no_related_sym: vec![
-            InstrmtMDReqGrpNoRelatedSymEntry::new().with_symbol("AAPL"),
-            InstrmtMDReqGrpNoRelatedSymEntry::new().with_symbol("MSFT"),
-        ],
-    })
-    .into_message(&auth, 7);
+    let md_req = MarketDataRequest::new()
+        .with(MD_REQ_ID, "MD-1")
+        .with(
+            SUBSCRIPTION_REQUEST_TYPE,
+            SubscriptionRequestType::SnapshotAndUpdates,
+        )
+        .with(MARKET_DEPTH, 0)
+        .with(
+            NO_MD_ENTRY_TYPES,
+            [
+                NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Bid),
+                NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Offer),
+            ],
+        )
+        .add(
+            NO_RELATED_SYM,
+            InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "AAPL"),
+        )
+        .add(
+            NO_RELATED_SYM,
+            InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "MSFT"),
+        )
+        .into_message(&auth, 7);
 
     let wire = md_req.encode();
     let decoded = validator

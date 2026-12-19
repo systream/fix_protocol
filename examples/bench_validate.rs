@@ -3,8 +3,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use fix_protocol::fix44::{
-    ExecInst, Heartbeat, NewOrderSingle, NewOrderSingleRequired, NoPartyIDsEntry,
-    NoPartySubIDsEntry, OrdType, PartyIDSource, PartyRole, PartySubIDType, Side,
+    CL_ORD_ID, COUNTRY_OF_ISSUE, CURRENCY, EXEC_INST, ExecInst, Heartbeat, NO_PARTY_IDS,
+    NO_PARTY_SUB_IDS, NewOrderSingle, NoPartyIDsEntry, NoPartySubIDsEntry, ORD_TYPE, ORDER_QTY,
+    OrdType, PARTY_ID, PARTY_ID_SOURCE, PARTY_ROLE, PARTY_SUB_ID, PARTY_SUB_ID_TYPE, PRICE,
+    PartyIDSource, PartyRole, PartySubIDType, SECURITY_EXCHANGE, SIDE, SYMBOL, Side, TEST_REQ_ID,
+    TRANSACT_TIME,
 };
 use fix_protocol::{Auth, DecodeScratch, Dictionary, FastValidator, Message, ValidationConfig, Validator};
 
@@ -28,36 +31,37 @@ fn main() {
     let auth = Auth::new("BUYER_FIRM".into(), "EXCHANGE_01".into());
 
     let hb_wire = Heartbeat::new()
-        .with_test_req_id("PING-1")
+        .with(TEST_REQ_ID, "PING-1")
         .into_message(&auth, 1)
         .encode();
 
-    let order_wire = NewOrderSingle::new(NewOrderSingleRequired {
-        cl_ord_id: "ORD-20261219-00001".into(),
-        side: Side::Buy,
-        transact_time: "20261219-12:00:00.123".into(),
-        ord_type: OrdType::Limit,
-    })
-    .with_symbol("AAPL")
-    .with_order_qty(250)
-    .with_price(185.25)
-    .with_currency("USD")
-    .with_security_exchange("XNAS")
-    .with_country_of_issue("US")
-    .with_exec_inst([ExecInst::NotHeld, ExecInst::Work])
-    .add_no_party_ids(
-        NoPartyIDsEntry::new()
-            .with_party_id("TRADER1")
-            .with_party_id_source(PartyIDSource::Proprietary)
-            .with_party_role(PartyRole::ExecutingTrader)
-            .add_no_party_sub_ids(
-                NoPartySubIDsEntry::new()
-                    .with_party_sub_id("SUB1")
-                    .with_party_sub_id_type(PartySubIDType::Firm),
-            ),
-    )
-    .into_message(&auth, 42)
-    .encode();
+    let order_wire = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-20261219-00001")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261219-12:00:00.123")
+        .with(ORD_TYPE, OrdType::Limit)
+        .with(SYMBOL, "AAPL")
+        .with(ORDER_QTY, 250)
+        .with(PRICE, 185.25)
+        .with(CURRENCY, "USD")
+        .with(SECURITY_EXCHANGE, "XNAS")
+        .with(COUNTRY_OF_ISSUE, "US")
+        .with(EXEC_INST, [ExecInst::NotHeld, ExecInst::Work])
+        .add(
+            NO_PARTY_IDS,
+            NoPartyIDsEntry::new()
+                .with(PARTY_ID, "TRADER1")
+                .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+                .with(PARTY_ROLE, PartyRole::ExecutingTrader)
+                .add(
+                    NO_PARTY_SUB_IDS,
+                    NoPartySubIDsEntry::new()
+                        .with(PARTY_SUB_ID, "SUB1")
+                        .with(PARTY_SUB_ID_TYPE, PartySubIDType::Firm),
+                ),
+        )
+        .into_message(&auth, 42)
+        .encode();
 
     let cfg = ValidationConfig::default().with_strict_section_order(true);
     let dict = Arc::new(Dictionary::from_file("specs/FIX44.xml").expect("load FIX44.xml"));

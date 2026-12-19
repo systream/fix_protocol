@@ -17,22 +17,23 @@ Cargo automatically re-runs code generation whenever either file changes:
 
 ### What `build.rs` Generates
 
-Everything is available under `fix_protocol::fix44` (with enums, groups, and messages re-exported at the module root):
+Everything is available under `fix_protocol::fix44` (with enums, field markers, groups, and messages re-exported at the module root):
 
 | Module | Contents |
 | :--- | :--- |
-| `fix44::tags` | All 912 FIX 4.4 tag constants (e.g. `CL_ORD_ID`, `SIDE`, `PRICE`) |
+| `fix44::tags` | All 912 numeric FIX 4.4 tag constants (`u32`, e.g. `CL_ORD_ID`, `SIDE`, `PRICE`) |
+| `fix44::fields` | Typed zero-sized field constants for `.with(TAG, value)` / `.add(GROUP_TAG, entry)` (re-exported at `fix44::*`) |
+| `fix44::markers` | Zero-sized marker types backing typestate tracking (`Missing<F>` / `Set<F>`) |
 | `fix44::msg_types` | All 93 `MsgType` constants (e.g. `HEARTBEAT`, `LOGON`, `NEW_ORDER_SINGLE`) |
 | `fix44::enums` | Strongly-typed Rust enums for `<value enum='...'/>` fields with `.as_str()` and `::from_fix(&str)` |
-| `fix44::groups` | Repeating group entry builders (e.g. `NoPartyIDsEntry`, `NoMDEntryTypesEntry`) |
-| `fix44::messages` | Typed message builders (e.g. `Heartbeat`, `Logon`, `NewOrderSingle`) |
+| `fix44::groups` | Typestate repeating group entry builders (e.g. `NoPartyIDsEntry`, `NoMDEntryTypesEntry`) |
+| `fix44::messages` | Typestate FIX 4.4 message builders (e.g. `Heartbeat`, `Logon`, `NewOrderSingle`) |
 
 ### Design Rules
 
-- **Compile-time required fields:** Messages and group entries that have `required='Y'` fields in `specs/FIX44.xml` take a `<Name>Required` struct in `::new(...)`. Omitting any required field is a compile error. Messages with no required body fields (like `Heartbeat`) expose `::new()` with no arguments.
-- **Chainable optional fields:** Every optional field gets a `.with_<field_name>(...)` method. Repeating groups get both `.with_<group>(iter)` and `.add_<group>(entry)`.
-- **XML-order serialization:** Calling `.with_*()` methods in any order still emits tags in XML specification order — ensuring repeating group delimiter tags are always emitted first.
-- **Auto `LENGTH` → `DATA` framing:** Setting a `DATA` field (e.g. `.with_raw_data(...)`) automatically emits its paired `LENGTH` tag (e.g. `95 RawDataLength`) unless you set it explicitly.
+- **Compile-time typestate required fields (no `*Required` structs):** Every message and group entry starts with `::new()`, and fields are set in any order via `.with(TAG, value)` (or `.add(GROUP_TAG, entry)` for repeating groups). `into_message()` / `to_message()` is only available once every `required='Y'` field has been set; omitting a required field, passing an invalid tag for that message, or passing the wrong value type is a compile-time error.
+- **XML-order serialization:** Calling `.with(...)` in any order still emits tags in XML specification order — ensuring repeating group delimiter tags are always emitted first.
+- **Auto `LENGTH` → `DATA` framing:** Setting a `DATA` field (e.g. `.with(RAW_DATA, ...)`) automatically emits its paired `LENGTH` tag (e.g. `95 RawDataLength`) unless you set it explicitly.
 - **Custom/unknown tags:** Every message and group entry provides `.with_raw_field(tag, value)` for broker-specific tags (e.g. `5000+`).
 
 ### Customizing the Spec
@@ -49,12 +50,12 @@ To add custom fields, enum values, or modify required flags:
 
 ```rust
 use fix_protocol::Auth;
-use fix_protocol::fix44::Heartbeat;
+use fix_protocol::fix44::{Heartbeat, TEST_REQ_ID};
 
 let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
 
 let msg = Heartbeat::new()
-    .with_test_req_id("PING-1")
+    .with(TEST_REQ_ID, "PING-1")
     .into_message(&auth, 1);
 
 let wire = msg.encode(); // 8=FIX.4.4\x019=...\x0135=0\x01...
@@ -62,21 +63,22 @@ let wire = msg.encode(); // 8=FIX.4.4\x019=...\x0135=0\x01...
 
 ### 2. Logon (Compile-Time Required Fields + Auto `RawDataLength`)
 
-`Logon` requires `encrypt_method` (tag 98) and `heart_bt_int` (tag 108):
+`Logon` requires `ENCRYPT_METHOD` (tag 98) and `HEART_BT_INT` (tag 108), settable in any order:
 
 ```rust
 use fix_protocol::Auth;
-use fix_protocol::fix44::{EncryptMethod, Logon, LogonRequired};
+use fix_protocol::fix44::{
+    ENCRYPT_METHOD, EncryptMethod, HEART_BT_INT, Logon, RAW_DATA, RESET_SEQ_NUM_FLAG,
+};
 
 let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
 
-let msg = Logon::new(LogonRequired {
-    encrypt_method: EncryptMethod::None,
-    heart_bt_int: 30,
-})
-.with_reset_seq_num_flag(true)
-.with_raw_data("A\x01B=C") // automatically emits 95=5 before 96=A\x01B=C
-.into_message(&auth, 2);
+let msg = Logon::new()
+    .with(HEART_BT_INT, 30)
+    .with(ENCRYPT_METHOD, EncryptMethod::None)
+    .with(RESET_SEQ_NUM_FLAG, true)
+    .with(RAW_DATA, "A\x01B=C") // automatically emits 95=5 before 96=A\x01B=C
+    .into_message(&auth, 2);
 
 let wire = msg.encode();
 ```
@@ -84,12 +86,14 @@ let wire = msg.encode();
 If a required field is omitted, the code **will not compile**:
 
 ```rust,compile_fail
-use fix_protocol::fix44::{EncryptMethod, Logon, LogonRequired};
+use fix_protocol::Auth;
+use fix_protocol::fix44::{ENCRYPT_METHOD, EncryptMethod, Logon};
 
-// Compile error: missing field `heart_bt_int` in initializer of `LogonRequired`
-let _logon = Logon::new(LogonRequired {
-    encrypt_method: EncryptMethod::None,
-});
+let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
+// Compile error: `into_message` is not available while `Missing<HeartBtInt>` remains
+let _msg = Logon::new()
+    .with(ENCRYPT_METHOD, EncryptMethod::None)
+    .into_message(&auth, 2);
 ```
 
 ### 3. NewOrderSingle (Nested Repeating Groups, Multi-Value Enums & Custom Tags)
@@ -97,38 +101,35 @@ let _logon = Logon::new(LogonRequired {
 ```rust
 use time::OffsetDateTime;
 use fix_protocol::Auth;
-use fix_protocol::fix44::{
-    ExecInst, NewOrderSingle, NewOrderSingleRequired, NoPartyIDsEntry, NoPartySubIDsEntry,
-    OrdType, PartyIDSource, PartyRole, PartySubIDType, Side,
-};
+use fix_protocol::fix44::*;
 
 let auth = Auth::new("BUYER".into(), "VENUE".into());
 
-// Even if `.with_*()` calls are out of order, delimiter tag 448 (PartyID) is emitted first.
+// Even if `.with(...)` calls are out of order, delimiter tag 448 (PartyID) is emitted first.
 let party = NoPartyIDsEntry::new()
-    .with_party_role(PartyRole::ExecutingTrader)
-    .with_party_id_source(PartyIDSource::Proprietary)
-    .with_party_id("TRADER1")
-    .add_no_party_sub_ids(
+    .with(PARTY_ROLE, PartyRole::ExecutingTrader)
+    .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+    .with(PARTY_ID, "TRADER1")
+    .add(
+        NO_PARTY_SUB_IDS,
         NoPartySubIDsEntry::new()
-            .with_party_sub_id("SUB-A")
-            .with_party_sub_id_type(PartySubIDType::Firm),
+            .with(PARTY_SUB_ID, "SUB-A")
+            .with(PARTY_SUB_ID_TYPE, PartySubIDType::Firm),
     );
 
-let order = NewOrderSingle::new(NewOrderSingleRequired {
-    cl_ord_id: "ORD-001".into(),
-    side: Side::Buy,
-    transact_time: OffsetDateTime::now_utc().into(),
-    ord_type: OrdType::Limit,
-})
-.with_symbol("AAPL")
-.with_order_qty(100)       // FixFloat accepts ints, floats, or exact decimal strings
-.with_price(185.25)
-.with_currency("USD")
-.with_exec_inst([ExecInst::NotHeld, ExecInst::Work]) // emitted as "18=1 2"
-.add_no_party_ids(party)
-.with_raw_field(9001, "BROKER_CUSTOM")
-.into_message(&auth, 3);
+let order = NewOrderSingle::new()
+    .with(CL_ORD_ID, "ORD-001")
+    .with(SIDE, Side::Buy)
+    .with(TRANSACT_TIME, OffsetDateTime::now_utc())
+    .with(ORD_TYPE, OrdType::Limit)
+    .with(SYMBOL, "AAPL")
+    .with(ORDER_QTY, 100)       // FixFloat accepts ints, floats, or exact decimal strings
+    .with(PRICE, 185.25)
+    .with(CURRENCY, "USD")
+    .with(EXEC_INST, [ExecInst::NotHeld, ExecInst::Work]) // emitted as "18=1 2"
+    .add(NO_PARTY_IDS, party)
+    .with_raw_field(9001, "BROKER_CUSTOM")
+    .into_message(&auth, 3);
 
 let wire = order.encode();
 ```
@@ -137,31 +138,24 @@ let wire = order.encode();
 
 ```rust
 use fix_protocol::Auth;
-use fix_protocol::fix44::{
-    InstrmtMDReqGrpNoRelatedSymEntry, MDEntryType, MarketDataRequest, MarketDataRequestRequired,
-    NoMDEntryTypesEntry, NoMDEntryTypesEntryRequired, SubscriptionRequestType,
-};
+use fix_protocol::fix44::*;
 
 let auth = Auth::new("SUBSCRIBER".into(), "FEED".into());
 
-let md_req = MarketDataRequest::new(MarketDataRequestRequired {
-    md_req_id: "MD-1".into(),
-    subscription_request_type: SubscriptionRequestType::SnapshotAndUpdates,
-    market_depth: 0,
-    no_md_entry_types: vec![
-        NoMDEntryTypesEntry::new(NoMDEntryTypesEntryRequired {
-            md_entry_type: MDEntryType::Bid,
-        }),
-        NoMDEntryTypesEntry::new(NoMDEntryTypesEntryRequired {
-            md_entry_type: MDEntryType::Offer,
-        }),
-    ],
-    no_related_sym: vec![
-        InstrmtMDReqGrpNoRelatedSymEntry::new().with_symbol("AAPL"),
-        InstrmtMDReqGrpNoRelatedSymEntry::new().with_symbol("MSFT"),
-    ],
-})
-.into_message(&auth, 4);
+let md_req = MarketDataRequest::new()
+    .with(MD_REQ_ID, "MD-1")
+    .with(SUBSCRIPTION_REQUEST_TYPE, SubscriptionRequestType::SnapshotAndUpdates)
+    .with(MARKET_DEPTH, 0)
+    .with(
+        NO_MD_ENTRY_TYPES,
+        [
+            NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Bid),
+            NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Offer),
+        ],
+    )
+    .add(NO_RELATED_SYM, InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "AAPL"))
+    .add(NO_RELATED_SYM, InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "MSFT"))
+    .into_message(&auth, 4);
 ```
 
 ### 5. Fast Compile-Time Validated & Zero-Copy Decoding (`FastValidator`)

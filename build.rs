@@ -26,6 +26,7 @@ enum ItemKind {
         auto_len_for_data: Option<String>,
     },
     Group {
+        group_name: String,
         num_tag: u32,
         entry_struct: String,
     },
@@ -33,7 +34,6 @@ enum ItemKind {
 
 #[derive(Debug, Clone)]
 struct StructItem {
-    snake_name: String,
     ident: String,
     required: bool,
     kind: ItemKind,
@@ -214,6 +214,8 @@ fn main() {
 
     emit_tags_module(&mut out, &fields_ordered);
     emit_msg_types_module(&mut out, &message_gens);
+    emit_typestate_prelude(&mut out);
+    emit_fields_module(&mut out, &fields_ordered);
     emit_enums_module(&mut out, &fields_ordered);
     emit_groups_module(&mut out, &group_gens);
     emit_messages_module(&mut out, &message_gens);
@@ -229,6 +231,7 @@ fn main() {
     );
 
     writeln!(out, "pub use enums::*;").unwrap();
+    writeln!(out, "pub use fields::*;").unwrap();
     writeln!(out, "pub use groups::*;").unwrap();
     writeln!(out, "pub use messages::*;").unwrap();
 
@@ -398,10 +401,8 @@ fn expand_into<'a>(
             "field" => {
                 let name = child.attribute("name").expect("field name");
                 let f = &fields[fields_by_name[name]];
-                let snake = to_snake_case(&f.name);
-                let ident = escape_ident(&snake);
+                let ident = escape_ident(&to_snake_case(&f.name));
                 out.push(StructItem {
-                    snake_name: snake,
                     ident,
                     required: parent_required && is_required(child),
                     kind: ItemKind::Field {
@@ -437,13 +438,12 @@ fn expand_into<'a>(
                     });
                 }
 
-                let snake = to_snake_case(group_name);
-                let ident = escape_ident(&snake);
+                let ident = escape_ident(&to_snake_case(group_name));
                 out.push(StructItem {
-                    snake_name: snake,
                     ident,
                     required: parent_required && is_required(child),
                     kind: ItemKind::Group {
+                        group_name: f.name.clone(),
                         num_tag: f.tag,
                         entry_struct,
                     },
@@ -493,6 +493,76 @@ fn emit_msg_types_module(out: &mut String, messages: &[MessageGen]) {
             out,
             "    pub const {const_name}: &str = {:?};",
             m.msg_type
+        )
+        .unwrap();
+    }
+    writeln!(out, "}}\n").unwrap();
+}
+
+fn emit_typestate_prelude(out: &mut String) {
+    writeln!(
+        out,
+        "/// Typestate marker indicating that required FIX field `F` has not been set yet."
+    )
+    .unwrap();
+    writeln!(out, "#[derive(Debug, Clone, Copy, Default)]").unwrap();
+    writeln!(out, "pub struct Missing<F>(core::marker::PhantomData<F>);\n").unwrap();
+
+    writeln!(
+        out,
+        "/// Typestate marker indicating that required FIX field `F` has been set."
+    )
+    .unwrap();
+    writeln!(out, "#[derive(Debug, Clone, Copy, Default)]").unwrap();
+    writeln!(out, "pub struct Set<F>(core::marker::PhantomData<F>);\n").unwrap();
+
+    writeln!(
+        out,
+        "/// Compile-time typed field setter powering `.with(TAG, value)` on FIX 4.4 builders."
+    )
+    .unwrap();
+    writeln!(out, "pub trait WithField<Tag, Val> {{").unwrap();
+    writeln!(out, "    type Output;").unwrap();
+    writeln!(out, "    fn with_field(self, tag: Tag, value: Val) -> Self::Output;").unwrap();
+    writeln!(out, "}}\n").unwrap();
+
+    writeln!(
+        out,
+        "/// Compile-time typed repeating-group appender powering `.add(GROUP_TAG, entry)` on FIX 4.4 builders."
+    )
+    .unwrap();
+    writeln!(out, "pub trait AddGroupEntry<Tag, Entry> {{").unwrap();
+    writeln!(out, "    type Output;").unwrap();
+    writeln!(out, "    fn add_entry(self, tag: Tag, entry: Entry) -> Self::Output;").unwrap();
+    writeln!(out, "}}\n").unwrap();
+}
+
+fn emit_fields_module(out: &mut String, fields: &[FieldDef]) {
+    writeln!(
+        out,
+        "/// Zero-sized FIX 4.4 field marker types used by typestate builders."
+    )
+    .unwrap();
+    writeln!(out, "pub mod markers {{").unwrap();
+    for f in fields {
+        writeln!(out, "    /// Field marker for FIX tag {} (`{}`).", f.tag, f.name).unwrap();
+        writeln!(out, "    #[derive(Debug, Clone, Copy, Default)]").unwrap();
+        writeln!(out, "    pub struct {};", f.name).unwrap();
+    }
+    writeln!(out, "}}\n").unwrap();
+
+    writeln!(
+        out,
+        "/// Typed FIX 4.4 field tag constants for `.with(TAG, value)` and `.add(GROUP_TAG, entry)`."
+    )
+    .unwrap();
+    writeln!(out, "pub mod fields {{").unwrap();
+    for f in fields {
+        let const_name = to_screaming_snake(&f.name);
+        writeln!(
+            out,
+            "    pub const {const_name}: super::markers::{} = super::markers::{};",
+            f.name, f.name
         )
         .unwrap();
     }
@@ -580,133 +650,287 @@ fn emit_builder_struct(
     in_groups_mod: bool,
 ) {
     let group_prefix = if in_groups_mod { "" } else { "super::groups::" };
-    let required_items: Vec<&StructItem> = items.iter().filter(|i| i.required).collect();
-    let has_required = !required_items.is_empty();
+    let data_name = format!("{struct_name}Data");
+    let required_markers: Vec<String> = items
+        .iter()
+        .filter(|i| i.required)
+        .map(|i| item_marker_name(&i.kind).to_string())
+        .collect();
+    let req_count = required_markers.len();
+    let has_required = req_count > 0;
 
-    // 1. Emit `<StructName>Required` when at least one field/group is required.
-    if has_required {
-        writeln!(
-            out,
-            "    /// Compile-time required fields for [`{struct_name}`]."
-        )
-        .unwrap();
-        writeln!(out, "    #[derive(Debug, Clone)]").unwrap();
-        writeln!(out, "    pub struct {struct_name}Required {{").unwrap();
-        for it in &required_items {
-            let ty = required_field_type(&it.kind, group_prefix);
-            writeln!(out, "        pub {}: {ty},", it.ident).unwrap();
-        }
-        writeln!(out, "    }}\n").unwrap();
-    }
-
-    // 2. Emit main struct.
-    if let Some(mt) = msg_type {
-        writeln!(out, "    /// Typed builder for FIX 4.4 `{struct_name}` (`MsgType = {mt:?}`).").unwrap();
-    } else {
-        writeln!(out, "    /// Typed repeating group entry `{struct_name}`.").unwrap();
-    }
-    writeln!(out, "    #[derive(Debug, Clone)]").unwrap();
-    writeln!(out, "    pub struct {struct_name} {{").unwrap();
+    // 1. Private non-generic backing data struct (keeps typestate transitions zero-boilerplate
+    //    and avoids monomorphizing `write_fields` / `to_message`).
+    writeln!(out, "    #[derive(Debug, Clone, Default)]").unwrap();
+    writeln!(out, "    struct {data_name} {{").unwrap();
     for it in items {
-        let ty = stored_field_type(it, group_prefix);
+        let ty = stored_field_type(&it.kind, group_prefix);
         writeln!(out, "        {}: {ty},", it.ident).unwrap();
     }
     writeln!(out, "        raw_fields: Vec<crate::Field>,").unwrap();
     writeln!(out, "    }}\n").unwrap();
 
-    if !has_required {
-        writeln!(out, "    impl Default for {struct_name} {{").unwrap();
-        writeln!(out, "        fn default() -> Self {{").unwrap();
-        writeln!(out, "            Self::new()").unwrap();
+    writeln!(out, "    impl {data_name} {{").unwrap();
+    writeln!(
+        out,
+        "        fn write_fields(&self, out: &mut Vec<crate::Field>) {{"
+    )
+    .unwrap();
+    for it in items {
+        emit_write_item(out, it);
+    }
+    writeln!(out, "            out.extend(self.raw_fields.iter().cloned());").unwrap();
+    writeln!(out, "        }}").unwrap();
+    if msg_type.is_some() {
+        writeln!(out).unwrap();
+        writeln!(
+            out,
+            "        fn to_message(&self, msg_type: &'static str, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
+        )
+        .unwrap();
+        writeln!(out, "            let mut body = Vec::new();").unwrap();
+        writeln!(out, "            self.write_fields(&mut body);").unwrap();
+        writeln!(
+            out,
+            "            crate::Message::from_parts(crate::FixVersion::Fix44, std::borrow::Cow::Borrowed(msg_type), auth.clone(), msg_seq_num, body, None)"
+        )
+        .unwrap();
         writeln!(out, "        }}").unwrap();
+    }
+    writeln!(out, "    }}\n").unwrap();
+
+    // 2. Public typestate builder struct (defaulting to the completed `Set<...>` state so bare
+    //    type names like `Logon` or `Vec<NoMDEntryTypesEntry>` always represent valid messages).
+    if let Some(mt) = msg_type {
+        writeln!(
+            out,
+            "    /// Typestate builder for FIX 4.4 `{struct_name}` (`MsgType = {mt:?}`)."
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "    /// Typestate builder for repeating group entry `{struct_name}`."
+        )
+        .unwrap();
+    }
+
+    let state_params: Vec<String> = (0..req_count).map(|i| format!("S{i}")).collect();
+    let state_param_list = state_params.join(", ");
+    let default_params: String = required_markers
+        .iter()
+        .enumerate()
+        .map(|(i, m)| format!("S{i} = super::Set<super::markers::{m}>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let missing_args: String = required_markers
+        .iter()
+        .map(|m| format!("super::Missing<super::markers::{m}>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let set_args: String = required_markers
+        .iter()
+        .map(|m| format!("super::Set<super::markers::{m}>"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    if has_required {
+        writeln!(out, "    #[derive(Debug, Clone)]").unwrap();
+        writeln!(out, "    pub struct {struct_name}<{default_params}> {{").unwrap();
+        writeln!(out, "        data: {data_name},").unwrap();
+        writeln!(
+            out,
+            "        _state: core::marker::PhantomData<({state_param_list},)>,"
+        )
+        .unwrap();
+        writeln!(out, "    }}\n").unwrap();
+
+        // Constructor starting with all required fields `Missing<...>`.
+        writeln!(out, "    impl {struct_name}<{missing_args}> {{").unwrap();
+        writeln!(out, "        pub fn new() -> Self {{").unwrap();
+        writeln!(out, "            Self {{").unwrap();
+        writeln!(out, "                data: {data_name}::default(),").unwrap();
+        writeln!(out, "                _state: core::marker::PhantomData,").unwrap();
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}\n").unwrap();
+
+        // Builder combinators available in any state.
+        writeln!(
+            out,
+            "    impl<{state_param_list}> {struct_name}<{state_param_list}> {{"
+        )
+        .unwrap();
+        emit_common_builder_methods(out);
+        writeln!(out, "    }}\n").unwrap();
+
+        // Finalization methods available ONLY when every required field is `Set<...>`.
+        writeln!(out, "    impl {struct_name}<{set_args}> {{").unwrap();
+        if let Some(mt) = msg_type {
+            writeln!(out, "        pub const MSG_TYPE: &'static str = {mt:?};\n").unwrap();
+        }
+        emit_finalizer_methods(out, msg_type.is_some());
+        writeln!(out, "    }}\n").unwrap();
+    } else {
+        writeln!(out, "    #[derive(Debug, Clone, Default)]").unwrap();
+        writeln!(out, "    pub struct {struct_name} {{").unwrap();
+        writeln!(out, "        data: {data_name},").unwrap();
+        writeln!(out, "    }}\n").unwrap();
+
+        writeln!(out, "    impl {struct_name} {{").unwrap();
+        if let Some(mt) = msg_type {
+            writeln!(out, "        pub const MSG_TYPE: &'static str = {mt:?};\n").unwrap();
+        }
+        writeln!(out, "        pub fn new() -> Self {{").unwrap();
+        writeln!(out, "            Self {{ data: {data_name}::default() }}").unwrap();
+        writeln!(out, "        }}\n").unwrap();
+        emit_common_builder_methods(out);
+        emit_finalizer_methods(out, msg_type.is_some());
         writeln!(out, "    }}\n").unwrap();
     }
 
-    // 3. Emit impl block.
-    writeln!(out, "    impl {struct_name} {{").unwrap();
-    if let Some(mt) = msg_type {
-        writeln!(out, "        pub const MSG_TYPE: &'static str = {mt:?};\n").unwrap();
-    }
-
-    if has_required {
-        writeln!(
-            out,
-            "        pub fn new(required: {struct_name}Required) -> Self {{"
-        )
-        .unwrap();
-        writeln!(out, "            Self {{").unwrap();
-        for it in items {
-            if it.required {
-                writeln!(out, "                {}: required.{},", it.ident, it.ident).unwrap();
-            } else {
-                let init = optional_init_expr(&it.kind);
-                writeln!(out, "                {}: {init},", it.ident).unwrap();
-            }
-        }
-        writeln!(out, "                raw_fields: Vec::new(),").unwrap();
-        writeln!(out, "            }}").unwrap();
-        writeln!(out, "        }}\n").unwrap();
-    } else {
-        writeln!(out, "        pub fn new() -> Self {{").unwrap();
-        writeln!(out, "            Self {{").unwrap();
-        for it in items {
-            let init = optional_init_expr(&it.kind);
-            writeln!(out, "                {}: {init},", it.ident).unwrap();
-        }
-        writeln!(out, "                raw_fields: Vec::new(),").unwrap();
-        writeln!(out, "            }}").unwrap();
-        writeln!(out, "        }}\n").unwrap();
-    }
-
-    // 4. Emit `.with_*()` and `.add_*()` methods.
+    // 3. Emit `WithField` (and `AddGroupEntry` for repeating groups) for every field/group.
+    let mut req_idx = 0usize;
     for it in items {
+        let this_req_idx = if it.required {
+            let idx = req_idx;
+            req_idx += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let marker = item_marker_name(&it.kind);
+        let self_ty = if has_required {
+            format!("{struct_name}<{state_param_list}>")
+        } else {
+            struct_name.to_string()
+        };
+        let (out_ty, return_expr) = match this_req_idx {
+            Some(idx) => {
+                let next_args: String = (0..req_count)
+                    .map(|i| {
+                        if i == idx {
+                            format!("super::Set<super::markers::{marker}>")
+                        } else {
+                            format!("S{i}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (
+                    format!("{struct_name}<{next_args}>"),
+                    format!("{struct_name} {{ data: self.data, _state: core::marker::PhantomData }}"),
+                )
+            }
+            None => ("Self".to_string(), "self".to_string()),
+        };
+
         match &it.kind {
             ItemKind::Field { rust_type, .. } => {
-                if !it.required {
-                    let (param_ty, assign_expr) = optional_setter_sig(rust_type);
-                    writeln!(
-                        out,
-                        "        pub fn with_{}(mut self, value: {param_ty}) -> Self {{",
-                        it.snake_name
-                    )
-                    .unwrap();
-                    writeln!(out, "            self.{} = {assign_expr};", it.ident).unwrap();
-                    writeln!(out, "            self").unwrap();
-                    writeln!(out, "        }}\n").unwrap();
-                }
+                let (extra_generic, val_ty, assign_expr) = setter_trait_sig(rust_type);
+                let impl_generics = format_impl_generics(&state_params, extra_generic.as_deref());
+                writeln!(
+                    out,
+                    "    impl{impl_generics} super::WithField<super::markers::{marker}, {val_ty}> for {self_ty} {{"
+                )
+                .unwrap();
+                writeln!(out, "        type Output = {out_ty};").unwrap();
+                writeln!(out, "        #[inline]").unwrap();
+                writeln!(
+                    out,
+                    "        fn with_field(mut self, _: super::markers::{marker}, value: {val_ty}) -> Self::Output {{"
+                )
+                .unwrap();
+                writeln!(out, "            self.data.{} = {assign_expr};", it.ident).unwrap();
+                writeln!(out, "            {return_expr}").unwrap();
+                writeln!(out, "        }}").unwrap();
+                writeln!(out, "    }}").unwrap();
             }
             ItemKind::Group { entry_struct, .. } => {
                 let full_entry = format!("{group_prefix}{entry_struct}");
-                if !it.required {
-                    writeln!(
-                        out,
-                        "        pub fn with_{}(mut self, entries: impl IntoIterator<Item = {full_entry}>) -> Self {{",
-                        it.snake_name
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "            self.{} = entries.into_iter().collect();",
-                        it.ident
-                    )
-                    .unwrap();
-                    writeln!(out, "            self").unwrap();
-                    writeln!(out, "        }}\n").unwrap();
-                }
+                let iter_bound = format!("V: IntoIterator<Item = {full_entry}>");
+                let with_generics = format_impl_generics(&state_params, Some(&iter_bound));
                 writeln!(
                     out,
-                    "        pub fn add_{}(mut self, entry: {full_entry}) -> Self {{",
-                    it.snake_name
+                    "    impl{with_generics} super::WithField<super::markers::{marker}, V> for {self_ty} {{"
                 )
                 .unwrap();
-                writeln!(out, "            self.{}.push(entry);", it.ident).unwrap();
-                writeln!(out, "            self").unwrap();
-                writeln!(out, "        }}\n").unwrap();
+                writeln!(out, "        type Output = {out_ty};").unwrap();
+                writeln!(out, "        #[inline]").unwrap();
+                writeln!(
+                    out,
+                    "        fn with_field(mut self, _: super::markers::{marker}, value: V) -> Self::Output {{"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "            self.data.{} = value.into_iter().collect();",
+                    it.ident
+                )
+                .unwrap();
+                writeln!(out, "            {return_expr}").unwrap();
+                writeln!(out, "        }}").unwrap();
+                writeln!(out, "    }}").unwrap();
+
+                let add_generics = format_impl_generics(&state_params, None);
+                writeln!(
+                    out,
+                    "    impl{add_generics} super::AddGroupEntry<super::markers::{marker}, {full_entry}> for {self_ty} {{"
+                )
+                .unwrap();
+                writeln!(out, "        type Output = {out_ty};").unwrap();
+                writeln!(out, "        #[inline]").unwrap();
+                writeln!(
+                    out,
+                    "        fn add_entry(mut self, _: super::markers::{marker}, entry: {full_entry}) -> Self::Output {{"
+                )
+                .unwrap();
+                writeln!(out, "            self.data.{}.push(entry);", it.ident).unwrap();
+                writeln!(out, "            {return_expr}").unwrap();
+                writeln!(out, "        }}").unwrap();
+                writeln!(out, "    }}").unwrap();
             }
         }
     }
+    writeln!(out).unwrap();
+}
 
-    // 5. Escape hatch for custom/unknown broker tags.
+fn emit_common_builder_methods(out: &mut String) {
+    writeln!(
+        out,
+        "        /// Set a typed FIX 4.4 field or repeating group (e.g. `.with(HEART_BT_INT, 30)`)."
+    )
+    .unwrap();
+    writeln!(out, "        #[inline]").unwrap();
+    writeln!(
+        out,
+        "        pub fn with<Tag, Val>(self, tag: Tag, value: Val) -> <Self as super::WithField<Tag, Val>>::Output"
+    )
+    .unwrap();
+    writeln!(out, "        where").unwrap();
+    writeln!(out, "            Self: super::WithField<Tag, Val>,").unwrap();
+    writeln!(out, "        {{").unwrap();
+    writeln!(out, "            super::WithField::with_field(self, tag, value)").unwrap();
+    writeln!(out, "        }}\n").unwrap();
+
+    writeln!(
+        out,
+        "        /// Append a single entry to a FIX 4.4 repeating group (e.g. `.add(NO_PARTY_IDS, entry)`)."
+    )
+    .unwrap();
+    writeln!(out, "        #[inline]").unwrap();
+    writeln!(
+        out,
+        "        pub fn add<Tag, Entry>(self, tag: Tag, entry: Entry) -> <Self as super::AddGroupEntry<Tag, Entry>>::Output"
+    )
+    .unwrap();
+    writeln!(out, "        where").unwrap();
+    writeln!(out, "            Self: super::AddGroupEntry<Tag, Entry>,").unwrap();
+    writeln!(out, "        {{").unwrap();
+    writeln!(out, "            super::AddGroupEntry::add_entry(self, tag, entry)").unwrap();
+    writeln!(out, "        }}\n").unwrap();
+
     writeln!(
         out,
         "        /// Attach a custom or non-standard raw FIX field (e.g. user-defined tags 5000+)."
@@ -719,43 +943,34 @@ fn emit_builder_struct(
     .unwrap();
     writeln!(
         out,
-        "            self.raw_fields.push(crate::Field::new(tag, value));"
+        "            self.data.raw_fields.push(crate::Field::new(tag, value));"
     )
     .unwrap();
     writeln!(out, "            self").unwrap();
     writeln!(out, "        }}\n").unwrap();
+}
 
-    // 6. Emit `write_fields` in exact XML specification order.
+fn emit_finalizer_methods(out: &mut String, is_message: bool) {
     writeln!(
         out,
         "        pub fn write_fields(&self, out: &mut Vec<crate::Field>) {{"
     )
     .unwrap();
-    for it in items {
-        emit_write_item(out, it);
-    }
-    writeln!(out, "            out.extend(self.raw_fields.iter().cloned());").unwrap();
+    writeln!(out, "            self.data.write_fields(out);").unwrap();
     writeln!(out, "        }}").unwrap();
 
-    // 7. Message conversion helpers.
-    if msg_type.is_some() {
+    if is_message {
         writeln!(out).unwrap();
         writeln!(
             out,
             "        pub fn to_message(&self, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
         )
         .unwrap();
-        writeln!(out, "            let mut body = Vec::new();").unwrap();
-        writeln!(out, "            self.write_fields(&mut body);").unwrap();
         writeln!(
             out,
-            "            let mut msg = crate::Message::with_version(crate::FixVersion::Fix44, Self::MSG_TYPE, auth, msg_seq_num);"
+            "            self.data.to_message(Self::MSG_TYPE, auth, msg_seq_num)"
         )
         .unwrap();
-        writeln!(out, "            for field in body {{").unwrap();
-        writeln!(out, "                msg.push(field);").unwrap();
-        writeln!(out, "            }}").unwrap();
-        writeln!(out, "            msg").unwrap();
         writeln!(out, "        }}\n").unwrap();
 
         writeln!(
@@ -766,11 +981,28 @@ fn emit_builder_struct(
         writeln!(out, "            self.to_message(auth, msg_seq_num)").unwrap();
         writeln!(out, "        }}").unwrap();
     }
-
-    writeln!(out, "    }}\n").unwrap();
 }
 
-fn required_field_type(kind: &ItemKind, group_prefix: &str) -> String {
+fn item_marker_name(kind: &ItemKind) -> &str {
+    match kind {
+        ItemKind::Field { field_name, .. } => field_name,
+        ItemKind::Group { group_name, .. } => group_name,
+    }
+}
+
+fn format_impl_generics(state_params: &[String], extra: Option<&str>) -> String {
+    let mut parts: Vec<&str> = state_params.iter().map(String::as_str).collect();
+    if let Some(e) = extra {
+        parts.push(e);
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", parts.join(", "))
+    }
+}
+
+fn field_value_type(kind: &ItemKind, group_prefix: &str) -> String {
     match kind {
         ItemKind::Field { rust_type, .. } => match rust_type {
             RustType::Bool => "bool".into(),
@@ -788,46 +1020,43 @@ fn required_field_type(kind: &ItemKind, group_prefix: &str) -> String {
     }
 }
 
-fn stored_field_type(it: &StructItem, group_prefix: &str) -> String {
-    if it.required {
-        return required_field_type(&it.kind, group_prefix);
-    }
-    match &it.kind {
-        ItemKind::Field { rust_type, .. } => match rust_type {
-            RustType::MultiEnum(e) => format!("Vec<super::enums::{e}>"),
-            _ => format!("Option<{}>", required_field_type(&it.kind, group_prefix)),
-        },
+fn stored_field_type(kind: &ItemKind, group_prefix: &str) -> String {
+    match kind {
+        ItemKind::Field {
+            rust_type: RustType::MultiEnum(e),
+            ..
+        } => format!("Vec<super::enums::{e}>"),
+        ItemKind::Field { .. } => format!("Option<{}>", field_value_type(kind, group_prefix)),
         ItemKind::Group { entry_struct, .. } => format!("Vec<{group_prefix}{entry_struct}>"),
     }
 }
 
-fn optional_init_expr(kind: &ItemKind) -> &'static str {
-    match kind {
-        ItemKind::Field {
-            rust_type: RustType::MultiEnum(_),
-            ..
-        }
-        | ItemKind::Group { .. } => "Vec::new()",
-        ItemKind::Field { .. } => "None",
-    }
-}
-
-fn optional_setter_sig(rust_type: &RustType) -> (String, String) {
+fn setter_trait_sig(rust_type: &RustType) -> (Option<String>, String, String) {
     match rust_type {
-        RustType::Bool => ("bool".into(), "Some(value)".into()),
-        RustType::I64 => ("i64".into(), "Some(value)".into()),
-        RustType::U64 => ("u64".into(), "Some(value)".into()),
-        RustType::U8 => ("u8".into(), "Some(value)".into()),
-        RustType::Char => ("char".into(), "Some(value)".into()),
-        RustType::FixFloat => ("impl Into<crate::FixFloat>".into(), "Some(value.into())".into()),
-        RustType::FixTimestamp => (
-            "impl Into<crate::FixTimestamp>".into(),
+        RustType::Bool => (None, "bool".into(), "Some(value)".into()),
+        RustType::I64 => (None, "i64".into(), "Some(value)".into()),
+        RustType::U64 => (None, "u64".into(), "Some(value)".into()),
+        RustType::U8 => (None, "u8".into(), "Some(value)".into()),
+        RustType::Char => (None, "char".into(), "Some(value)".into()),
+        RustType::FixFloat => (
+            Some("V: Into<crate::FixFloat>".into()),
+            "V".into(),
             "Some(value.into())".into(),
         ),
-        RustType::String => ("impl Into<String>".into(), "Some(value.into())".into()),
-        RustType::Enum(e) => (format!("super::enums::{e}"), "Some(value)".into()),
+        RustType::FixTimestamp => (
+            Some("V: Into<crate::FixTimestamp>".into()),
+            "V".into(),
+            "Some(value.into())".into(),
+        ),
+        RustType::String => (
+            Some("V: Into<String>".into()),
+            "V".into(),
+            "Some(value.into())".into(),
+        ),
+        RustType::Enum(e) => (None, format!("super::enums::{e}"), "Some(value)".into()),
         RustType::MultiEnum(e) => (
-            format!("impl IntoIterator<Item = super::enums::{e}>"),
+            Some(format!("V: IntoIterator<Item = super::enums::{e}>")),
+            "V".into(),
             "value.into_iter().collect()".into(),
         ),
     }
@@ -840,127 +1069,63 @@ fn emit_write_item(out: &mut String, it: &StructItem) {
             rust_type,
             auto_len_for_data,
             ..
-        } => {
-            if it.required {
-                match rust_type {
-                    RustType::Bool => {
-                        writeln!(
-                            out,
-                            "            out.push(crate::Field::new({tag}, if self.{} {{ \"Y\" }} else {{ \"N\" }}));",
-                            it.ident
-                        )
-                        .unwrap();
-                    }
-                    RustType::I64 | RustType::U64 | RustType::U8 | RustType::Char => {
-                        writeln!(
-                            out,
-                            "            out.push(crate::Field::new({tag}, self.{}.to_string()));",
-                            it.ident
-                        )
-                        .unwrap();
-                    }
-                    RustType::FixFloat | RustType::FixTimestamp | RustType::String => {
-                        writeln!(
-                            out,
-                            "            out.push(crate::Field::new({tag}, self.{}.as_str()));",
-                            it.ident
-                        )
-                        .unwrap();
-                    }
-                    RustType::Enum(_) => {
-                        writeln!(
-                            out,
-                            "            out.push(crate::Field::new({tag}, self.{}.as_str()));",
-                            it.ident
-                        )
-                        .unwrap();
-                    }
-                    RustType::MultiEnum(_) => {
-                        writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
-                        writeln!(
-                            out,
-                            "                let joined = self.{}.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(\" \");",
-                            it.ident
-                        )
-                        .unwrap();
-                        writeln!(
-                            out,
-                            "                out.push(crate::Field::new({tag}, joined));"
-                        )
-                        .unwrap();
-                        writeln!(out, "            }}").unwrap();
-                    }
-                }
-            } else {
-                match rust_type {
-                    RustType::MultiEnum(_) => {
-                        writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
-                        writeln!(
-                            out,
-                            "                let joined = self.{}.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(\" \");",
-                            it.ident
-                        )
-                        .unwrap();
-                        writeln!(
-                            out,
-                            "                out.push(crate::Field::new({tag}, joined));"
-                        )
-                        .unwrap();
-                        writeln!(out, "            }}").unwrap();
-                    }
-                    _ => {
-                        if let Some(data_ident) = auto_len_for_data {
-                            writeln!(
-                                out,
-                                "            if let Some(v) = self.{} {{",
-                                it.ident
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "                out.push(crate::Field::new({tag}, v.to_string()));"
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "            }} else if let Some(ref data) = self.{data_ident} {{"
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "                out.push(crate::Field::new({tag}, data.len().to_string()));"
-                            )
-                            .unwrap();
-                            writeln!(out, "            }}").unwrap();
-                        } else {
-                            let val_expr = match rust_type {
-                                RustType::Bool => "if *v { \"Y\" } else { \"N\" }",
-                                RustType::I64 | RustType::U64 | RustType::U8 | RustType::Char => {
-                                    "v.to_string()"
-                                }
-                                RustType::FixFloat
-                                | RustType::FixTimestamp
-                                | RustType::String
-                                | RustType::Enum(_) => "v.as_str()",
-                                RustType::MultiEnum(_) => unreachable!(),
-                            };
-                            writeln!(
-                                out,
-                                "            if let Some(ref v) = self.{} {{",
-                                it.ident
-                            )
-                            .unwrap();
-                            writeln!(
-                                out,
-                                "                out.push(crate::Field::new({tag}, {val_expr}));"
-                            )
-                            .unwrap();
-                            writeln!(out, "            }}").unwrap();
+        } => match rust_type {
+            RustType::MultiEnum(_) => {
+                writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
+                writeln!(
+                    out,
+                    "                let joined = self.{}.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(\" \");",
+                    it.ident
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "                out.push(crate::Field::new({tag}, joined));"
+                )
+                .unwrap();
+                writeln!(out, "            }}").unwrap();
+            }
+            _ => {
+                if let Some(data_ident) = auto_len_for_data {
+                    writeln!(out, "            if let Some(v) = self.{} {{", it.ident).unwrap();
+                    writeln!(
+                        out,
+                        "                out.push(crate::Field::new({tag}, v.to_string()));"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "            }} else if let Some(ref data) = self.{data_ident} {{"
+                    )
+                    .unwrap();
+                    writeln!(
+                        out,
+                        "                out.push(crate::Field::new({tag}, data.len().to_string()));"
+                    )
+                    .unwrap();
+                    writeln!(out, "            }}").unwrap();
+                } else {
+                    let val_expr = match rust_type {
+                        RustType::Bool => "if *v { \"Y\" } else { \"N\" }",
+                        RustType::I64 | RustType::U64 | RustType::U8 | RustType::Char => {
+                            "v.to_string()"
                         }
-                    }
+                        RustType::FixFloat
+                        | RustType::FixTimestamp
+                        | RustType::String
+                        | RustType::Enum(_) => "v.as_str()",
+                        RustType::MultiEnum(_) => unreachable!(),
+                    };
+                    writeln!(out, "            if let Some(ref v) = self.{} {{", it.ident).unwrap();
+                    writeln!(
+                        out,
+                        "                out.push(crate::Field::new({tag}, {val_expr}));"
+                    )
+                    .unwrap();
+                    writeln!(out, "            }}").unwrap();
                 }
             }
-        }
+        },
         ItemKind::Group { num_tag, .. } => {
             writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
             writeln!(

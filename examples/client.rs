@@ -56,6 +56,6 @@ fn send_msg(stream: &mut TcpStream, msg: &Message) -> std::io::Result<()> {
     let encoded = msg.encode();
     stream.write_all(encoded.as_bytes())?;
     //println!("Sent message: {}", encoded);
-    print!(".");
+    //print!(".");
     Ok(())
 }
