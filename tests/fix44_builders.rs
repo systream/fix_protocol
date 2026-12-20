@@ -8,11 +8,13 @@ use fix_protocol::fix44::{
     MD_REQ_ID, MDEntryType, MarketDataRequest, NO_MD_ENTRY_TYPES, NO_PARTY_IDS, NO_PARTY_SUB_IDS,
     NO_RELATED_SYM, NewOrderSingle, NoMDEntryTypesEntry, NoPartyIDsEntry, NoPartySubIDsEntry,
     ORD_TYPE, ORDER_QTY, OrdType, PARTY_ID, PARTY_ID_SOURCE, PARTY_ROLE, PARTY_SUB_ID,
-    PARTY_SUB_ID_TYPE, PRICE, PartyIDSource, PartyRole, PartySubIDType, RAW_DATA,
+    PARTY_SUB_ID_TYPE, PRICE, PartyIDSource, PartyRole, PartySubIDType, RAW_DATA, RAW_DATA_LENGTH,
     RESET_SEQ_NUM_FLAG, SECURITY_EXCHANGE, SIDE, SUBSCRIPTION_REQUEST_TYPE, SYMBOL, Side,
     SubscriptionRequestType, TEST_REQ_ID, TRANSACT_TIME,
 };
-use fix_protocol::{Auth, Dictionary, FixVersion, ValidationConfig, Validator};
+use fix_protocol::{
+    Auth, DecodeScratch, Dictionary, FastValidator, FixVersion, ValidationConfig, Validator,
+};
 
 fn strict_validator() -> Validator {
     let dict = Arc::new(Dictionary::from_file("specs/FIX44.xml").expect("load FIX44.xml"));
@@ -161,4 +163,91 @@ fn generated_enums_roundtrip() {
     assert_eq!(Side::from_fix("INVALID"), None);
     assert_eq!(OrdType::Limit.as_str(), "2");
     assert_eq!(OrdType::from_fix("2"), Some(OrdType::Limit));
+}
+
+#[test]
+fn sparse_builder_is_compact_and_handles_overwrites_and_direct_encoding() {
+    assert_eq!(std::mem::size_of::<NewOrderSingle>(), 24);
+
+    let validator = strict_validator();
+    let fast = FastValidator::with_config(
+        ValidationConfig::default().with_strict_section_order(true),
+    );
+    let mut scratch = DecodeScratch::with_capacity(64);
+    let auth = Auth::new("BUYER".into(), "VENUE".into());
+
+    // Overwriting a field or replacing a group must not emit duplicates.
+    let order = NewOrderSingle::new()
+        .with(CL_ORD_ID, "OLD-ID")
+        .with(CL_ORD_ID, "NEW-ID")
+        .with(SIDE, Side::Sell)
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261219-12:00:00.123")
+        .with(ORD_TYPE, OrdType::Limit)
+        .with(SYMBOL, "MSFT")
+        .with(SYMBOL, "AAPL")
+        .with(ORDER_QTY, 500u32)
+        .with(PRICE, 199.5)
+        .with(EXEC_INST, [ExecInst::NotHeld, ExecInst::Work])
+        .with(
+            NO_PARTY_IDS,
+            [NoPartyIDsEntry::new()
+                .with(PARTY_ID, "OLD_PARTY")
+                .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+                .with(PARTY_ROLE, PartyRole::ExecutingFirm)],
+        )
+        .with(
+            NO_PARTY_IDS,
+            [NoPartyIDsEntry::new()
+                .with(PARTY_ROLE, PartyRole::ExecutingTrader)
+                .with(PARTY_ID, "NEW_PARTY")
+                .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)],
+        );
+
+    let mut wire_bytes = Vec::new();
+    order.encode_into_bytes(&auth, 9, &mut wire_bytes);
+    let wire_str = std::str::from_utf8(&wire_bytes).expect("valid UTF-8");
+
+    let decoded = validator
+        .decode(wire_str)
+        .expect("direct-encoded NewOrderSingle passes strict Validator");
+    assert_eq!(decoded.get_str(11), Some("NEW-ID"));
+    assert_eq!(decoded.get_str(54), Some("1"));
+    assert_eq!(decoded.get_str(55), Some("AAPL"));
+    assert_eq!(decoded.get_str(44), Some("199.5"));
+    assert_eq!(decoded.get_u32(453), Some(1));
+    assert_eq!(decoded.get_str(448), Some("NEW_PARTY"));
+
+    let fast_ref = fast
+        .decode_ref(wire_str, &mut scratch)
+        .expect("direct-encoded NewOrderSingle passes FastValidator");
+    assert_eq!(fast_ref.msg_seq_num(), 9);
+    assert_eq!(fast_ref.get_str(55), Some("AAPL"));
+
+    // Explicit RawDataLength given AFTER RawData must still be emitted before RawData with no duplicate.
+    let raw_payload = "X\x01Y=Z";
+    let mut reuse_str = String::from("stale contents that must be cleared");
+    Logon::new()
+        .with(ENCRYPT_METHOD, EncryptMethod::None)
+        .with(HEART_BT_INT, 30)
+        .with(RAW_DATA, raw_payload)
+        .with(RAW_DATA_LENGTH, raw_payload.len() as u64)
+        .encode_into(&auth, 10, &mut reuse_str);
+
+    let decoded_logon = validator
+        .decode(&reuse_str)
+        .expect("direct-encoded Logon with explicit reversed RawDataLength passes strict Validator");
+    assert_eq!(decoded_logon.get_u32(95), Some(raw_payload.len() as u32));
+    assert_eq!(decoded_logon.get_str(96), Some(raw_payload));
+
+    // Message::encode_into_bytes / encode_into reuse buffer cleanly.
+    let msg = order.into_message(&auth, 11);
+    let mut msg_buf = Vec::new();
+    msg.encode_into_bytes(&mut msg_buf);
+    let msg_wire = std::str::from_utf8(&msg_buf).expect("valid UTF-8");
+    let decoded_msg = validator
+        .decode(msg_wire)
+        .expect("Message::encode_into_bytes passes strict Validator");
+    assert_eq!(decoded_msg.msg_seq_num, 11);
+    assert_eq!(decoded_msg.get_str(55), Some("AAPL"));
 }

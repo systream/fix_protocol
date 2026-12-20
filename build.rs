@@ -23,7 +23,7 @@ enum ItemKind {
         field_name: String,
         tag: u32,
         rust_type: RustType,
-        auto_len_for_data: Option<String>,
+        auto_len_tag: Option<u32>,
     },
     Group {
         group_name: String,
@@ -34,7 +34,6 @@ enum ItemKind {
 
 #[derive(Debug, Clone)]
 struct StructItem {
-    ident: String,
     required: bool,
     kind: ItemKind,
 }
@@ -355,27 +354,28 @@ fn expand_struct_items<'a>(
         &mut items,
     );
 
-    // Wire up auto-length references for optional LENGTH + DATA pairs present in this struct.
-    let present_fields: HashSet<String> = items
-        .iter()
-        .filter_map(|it| match &it.kind {
-            ItemKind::Field { field_name, .. } => Some(field_name.clone()),
-            _ => None,
-        })
-        .collect();
-
-    for it in &mut items {
-        if !it.required
-            && let ItemKind::Field {
-                field_name,
-                auto_len_for_data,
-                ..
-            } = &mut it.kind
+    // Wire up auto-length tag references for LENGTH + DATA pairs present in this struct.
+    let mut data_to_len_tag: HashMap<String, u32> = HashMap::new();
+    for it in &items {
+        if let ItemKind::Field {
+            field_name, tag, ..
+        } = &it.kind
             && let Some(&idx) = fields_by_name.get(field_name)
             && let Some(ref data_name) = fields[idx].associated_data_field
-            && present_fields.contains(data_name)
         {
-            *auto_len_for_data = Some(escape_ident(&to_snake_case(data_name)));
+            data_to_len_tag.insert(data_name.clone(), *tag);
+        }
+    }
+
+    for it in &mut items {
+        if let ItemKind::Field {
+            field_name,
+            auto_len_tag,
+            ..
+        } = &mut it.kind
+            && let Some(&len_tag) = data_to_len_tag.get(field_name)
+        {
+            *auto_len_tag = Some(len_tag);
         }
     }
 
@@ -401,15 +401,13 @@ fn expand_into<'a>(
             "field" => {
                 let name = child.attribute("name").expect("field name");
                 let f = &fields[fields_by_name[name]];
-                let ident = escape_ident(&to_snake_case(&f.name));
                 out.push(StructItem {
-                    ident,
                     required: parent_required && is_required(child),
                     kind: ItemKind::Field {
                         field_name: f.name.clone(),
                         tag: f.tag,
                         rust_type: rust_type_for_field(f),
-                        auto_len_for_data: None,
+                        auto_len_tag: None,
                     },
                 });
             }
@@ -438,9 +436,7 @@ fn expand_into<'a>(
                     });
                 }
 
-                let ident = escape_ident(&to_snake_case(group_name));
                 out.push(StructItem {
-                    ident,
                     required: parent_required && is_required(child),
                     kind: ItemKind::Group {
                         group_name: f.name.clone(),
@@ -650,7 +646,6 @@ fn emit_builder_struct(
     in_groups_mod: bool,
 ) {
     let group_prefix = if in_groups_mod { "" } else { "super::groups::" };
-    let data_name = format!("{struct_name}Data");
     let required_markers: Vec<String> = items
         .iter()
         .filter(|i| i.required)
@@ -659,48 +654,9 @@ fn emit_builder_struct(
     let req_count = required_markers.len();
     let has_required = req_count > 0;
 
-    // 1. Private non-generic backing data struct (keeps typestate transitions zero-boilerplate
-    //    and avoids monomorphizing `write_fields` / `to_message`).
-    writeln!(out, "    #[derive(Debug, Clone, Default)]").unwrap();
-    writeln!(out, "    struct {data_name} {{").unwrap();
-    for it in items {
-        let ty = stored_field_type(&it.kind, group_prefix);
-        writeln!(out, "        {}: {ty},", it.ident).unwrap();
-    }
-    writeln!(out, "        raw_fields: Vec<crate::Field>,").unwrap();
-    writeln!(out, "    }}\n").unwrap();
-
-    writeln!(out, "    impl {data_name} {{").unwrap();
-    writeln!(
-        out,
-        "        fn write_fields(&self, out: &mut Vec<crate::Field>) {{"
-    )
-    .unwrap();
-    for it in items {
-        emit_write_item(out, it);
-    }
-    writeln!(out, "            out.extend(self.raw_fields.iter().cloned());").unwrap();
-    writeln!(out, "        }}").unwrap();
-    if msg_type.is_some() {
-        writeln!(out).unwrap();
-        writeln!(
-            out,
-            "        fn to_message(&self, msg_type: &'static str, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
-        )
-        .unwrap();
-        writeln!(out, "            let mut body = Vec::new();").unwrap();
-        writeln!(out, "            self.write_fields(&mut body);").unwrap();
-        writeln!(
-            out,
-            "            crate::Message::from_parts(crate::FixVersion::Fix44, std::borrow::Cow::Borrowed(msg_type), auth.clone(), msg_seq_num, body, None)"
-        )
-        .unwrap();
-        writeln!(out, "        }}").unwrap();
-    }
-    writeln!(out, "    }}\n").unwrap();
-
-    // 2. Public typestate builder struct (defaulting to the completed `Set<...>` state so bare
-    //    type names like `Logon` or `Vec<NoMDEntryTypesEntry>` always represent valid messages).
+    // 1. Public typestate builder struct backed by compact 24-byte `SparseBuilder`
+    //    (defaulting to the completed `Set<...>` state so bare type names like `Logon` or
+    //    `Vec<NoMDEntryTypesEntry>` always represent valid messages).
     if let Some(mt) = msg_type {
         writeln!(
             out,
@@ -737,7 +693,7 @@ fn emit_builder_struct(
     if has_required {
         writeln!(out, "    #[derive(Debug, Clone)]").unwrap();
         writeln!(out, "    pub struct {struct_name}<{default_params}> {{").unwrap();
-        writeln!(out, "        data: {data_name},").unwrap();
+        writeln!(out, "        data: crate::builder::SparseBuilder,").unwrap();
         writeln!(
             out,
             "        _state: core::marker::PhantomData<({state_param_list},)>,"
@@ -747,9 +703,10 @@ fn emit_builder_struct(
 
         // Constructor starting with all required fields `Missing<...>`.
         writeln!(out, "    impl {struct_name}<{missing_args}> {{").unwrap();
+        writeln!(out, "        #[inline]").unwrap();
         writeln!(out, "        pub fn new() -> Self {{").unwrap();
         writeln!(out, "            Self {{").unwrap();
-        writeln!(out, "                data: {data_name}::default(),").unwrap();
+        writeln!(out, "                data: crate::builder::SparseBuilder::new(),").unwrap();
         writeln!(out, "                _state: core::marker::PhantomData,").unwrap();
         writeln!(out, "            }}").unwrap();
         writeln!(out, "        }}").unwrap();
@@ -774,24 +731,29 @@ fn emit_builder_struct(
     } else {
         writeln!(out, "    #[derive(Debug, Clone, Default)]").unwrap();
         writeln!(out, "    pub struct {struct_name} {{").unwrap();
-        writeln!(out, "        data: {data_name},").unwrap();
+        writeln!(out, "        data: crate::builder::SparseBuilder,").unwrap();
         writeln!(out, "    }}\n").unwrap();
 
         writeln!(out, "    impl {struct_name} {{").unwrap();
         if let Some(mt) = msg_type {
             writeln!(out, "        pub const MSG_TYPE: &'static str = {mt:?};\n").unwrap();
         }
+        writeln!(out, "        #[inline]").unwrap();
         writeln!(out, "        pub fn new() -> Self {{").unwrap();
-        writeln!(out, "            Self {{ data: {data_name}::default() }}").unwrap();
+        writeln!(
+            out,
+            "            Self {{ data: crate::builder::SparseBuilder::new() }}"
+        )
+        .unwrap();
         writeln!(out, "        }}\n").unwrap();
         emit_common_builder_methods(out);
         emit_finalizer_methods(out, msg_type.is_some());
         writeln!(out, "    }}\n").unwrap();
     }
 
-    // 3. Emit `WithField` (and `AddGroupEntry` for repeating groups) for every field/group.
+    // 2. Emit `WithField` (and `AddGroupEntry` for repeating groups) for every field/group.
     let mut req_idx = 0usize;
-    for it in items {
+    for (slot, it) in items.iter().enumerate() {
         let this_req_idx = if it.required {
             let idx = req_idx;
             req_idx += 1;
@@ -820,15 +782,24 @@ fn emit_builder_struct(
                     .join(", ");
                 (
                     format!("{struct_name}<{next_args}>"),
-                    format!("{struct_name} {{ data: self.data, _state: core::marker::PhantomData }}"),
+                    format!(
+                        "{struct_name} {{ data: self.data, _state: core::marker::PhantomData }}"
+                    ),
                 )
             }
             None => ("Self".to_string(), "self".to_string()),
         };
 
         match &it.kind {
-            ItemKind::Field { rust_type, .. } => {
-                let (extra_generic, val_ty, assign_expr) = setter_trait_sig(rust_type);
+            ItemKind::Field {
+                tag,
+                rust_type,
+                auto_len_tag,
+                ..
+            } => {
+                let auto_len = auto_len_tag.unwrap_or(0);
+                let (extra_generic, val_ty, stmt) =
+                    setter_trait_sig(rust_type, slot as u16, *tag, auto_len);
                 let impl_generics = format_impl_generics(&state_params, extra_generic.as_deref());
                 writeln!(
                     out,
@@ -842,12 +813,16 @@ fn emit_builder_struct(
                     "        fn with_field(mut self, _: super::markers::{marker}, value: {val_ty}) -> Self::Output {{"
                 )
                 .unwrap();
-                writeln!(out, "            self.data.{} = {assign_expr};", it.ident).unwrap();
+                writeln!(out, "            {stmt}").unwrap();
                 writeln!(out, "            {return_expr}").unwrap();
                 writeln!(out, "        }}").unwrap();
                 writeln!(out, "    }}").unwrap();
             }
-            ItemKind::Group { entry_struct, .. } => {
+            ItemKind::Group {
+                num_tag,
+                entry_struct,
+                ..
+            } => {
                 let full_entry = format!("{group_prefix}{entry_struct}");
                 let iter_bound = format!("V: IntoIterator<Item = {full_entry}>");
                 let with_generics = format_impl_generics(&state_params, Some(&iter_bound));
@@ -865,8 +840,7 @@ fn emit_builder_struct(
                 .unwrap();
                 writeln!(
                     out,
-                    "            self.data.{} = value.into_iter().collect();",
-                    it.ident
+                    "            self.data.set_group({slot}, {num_tag}, value.into_iter().map(|e| e.into_builder()));"
                 )
                 .unwrap();
                 writeln!(out, "            {return_expr}").unwrap();
@@ -886,7 +860,11 @@ fn emit_builder_struct(
                     "        fn add_entry(mut self, _: super::markers::{marker}, entry: {full_entry}) -> Self::Output {{"
                 )
                 .unwrap();
-                writeln!(out, "            self.data.{}.push(entry);", it.ident).unwrap();
+                writeln!(
+                    out,
+                    "            self.data.add_group_entry({slot}, {num_tag}, entry.into_builder());"
+                )
+                .unwrap();
                 writeln!(out, "            {return_expr}").unwrap();
                 writeln!(out, "        }}").unwrap();
                 writeln!(out, "    }}").unwrap();
@@ -936,6 +914,7 @@ fn emit_common_builder_methods(out: &mut String) {
         "        /// Attach a custom or non-standard raw FIX field (e.g. user-defined tags 5000+)."
     )
     .unwrap();
+    writeln!(out, "        #[inline]").unwrap();
     writeln!(
         out,
         "        pub fn with_raw_field(mut self, tag: u32, value: impl Into<crate::FieldValue>) -> Self {{"
@@ -943,7 +922,7 @@ fn emit_common_builder_methods(out: &mut String) {
     .unwrap();
     writeln!(
         out,
-        "            self.data.raw_fields.push(crate::Field::new(tag, value));"
+        "            self.data.push_raw_field(crate::Field::new(tag, value));"
     )
     .unwrap();
     writeln!(out, "            self").unwrap();
@@ -951,12 +930,17 @@ fn emit_common_builder_methods(out: &mut String) {
 }
 
 fn emit_finalizer_methods(out: &mut String, is_message: bool) {
+    let require_xml_order = if is_message { "false" } else { "true" };
     writeln!(
         out,
         "        pub fn write_fields(&self, out: &mut Vec<crate::Field>) {{"
     )
     .unwrap();
-    writeln!(out, "            self.data.write_fields(out);").unwrap();
+    writeln!(
+        out,
+        "            self.data.write_fields(out, {require_xml_order});"
+    )
+    .unwrap();
     writeln!(out, "        }}").unwrap();
 
     if is_message {
@@ -978,7 +962,73 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
             "        pub fn into_message(self, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
         )
         .unwrap();
-        writeln!(out, "            self.to_message(auth, msg_seq_num)").unwrap();
+        writeln!(
+            out,
+            "            self.data.into_message(Self::MSG_TYPE, auth, msg_seq_num)"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
+            "        /// Encodes directly to wire bytes into `out` without allocating an intermediate [`crate::Message`]."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn encode_into_bytes(&self, auth: &crate::Auth, msg_seq_num: u64, out: &mut Vec<u8>) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.encode_into_bytes(Self::MSG_TYPE, auth, msg_seq_num, out);"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
+            "        /// Encodes directly into `out` without allocating an intermediate [`crate::Message`]."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn encode_into(&self, auth: &crate::Auth, msg_seq_num: u64, out: &mut String) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.encode_into(Self::MSG_TYPE, auth, msg_seq_num, out);"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
+            "        /// Encodes directly into a `String` without allocating an intermediate [`crate::Message`]."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn encode(&self, auth: &crate::Auth, msg_seq_num: u64) -> String {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.encode(Self::MSG_TYPE, auth, msg_seq_num)"
+        )
+        .unwrap();
+        writeln!(out, "        }}").unwrap();
+    } else {
+        writeln!(out).unwrap();
+        writeln!(out, "        #[inline]").unwrap();
+        writeln!(out, "        #[allow(dead_code)]").unwrap();
+        writeln!(
+            out,
+            "        pub(crate) fn into_builder(self) -> crate::builder::SparseBuilder {{"
+        )
+        .unwrap();
+        writeln!(out, "            self.data").unwrap();
         writeln!(out, "        }}").unwrap();
     }
 }
@@ -1002,143 +1052,75 @@ fn format_impl_generics(state_params: &[String], extra: Option<&str>) -> String 
     }
 }
 
-fn field_value_type(kind: &ItemKind, group_prefix: &str) -> String {
-    match kind {
-        ItemKind::Field { rust_type, .. } => match rust_type {
-            RustType::Bool => "bool".into(),
-            RustType::I64 => "i64".into(),
-            RustType::U64 => "u64".into(),
-            RustType::U8 => "u8".into(),
-            RustType::Char => "char".into(),
-            RustType::FixFloat => "crate::FixFloat".into(),
-            RustType::FixTimestamp => "crate::FixTimestamp".into(),
-            RustType::String => "String".into(),
-            RustType::Enum(e) => format!("super::enums::{e}"),
-            RustType::MultiEnum(e) => format!("Vec<super::enums::{e}>"),
-        },
-        ItemKind::Group { entry_struct, .. } => format!("Vec<{group_prefix}{entry_struct}>"),
-    }
-}
-
-fn stored_field_type(kind: &ItemKind, group_prefix: &str) -> String {
-    match kind {
-        ItemKind::Field {
-            rust_type: RustType::MultiEnum(e),
-            ..
-        } => format!("Vec<super::enums::{e}>"),
-        ItemKind::Field { .. } => format!("Option<{}>", field_value_type(kind, group_prefix)),
-        ItemKind::Group { entry_struct, .. } => format!("Vec<{group_prefix}{entry_struct}>"),
-    }
-}
-
-fn setter_trait_sig(rust_type: &RustType) -> (Option<String>, String, String) {
+fn setter_trait_sig(
+    rust_type: &RustType,
+    slot: u16,
+    tag: u32,
+    auto_len: u32,
+) -> (Option<String>, String, String) {
     match rust_type {
-        RustType::Bool => (None, "bool".into(), "Some(value)".into()),
-        RustType::I64 => (None, "i64".into(), "Some(value)".into()),
-        RustType::U64 => (None, "u64".into(), "Some(value)".into()),
-        RustType::U8 => (None, "u8".into(), "Some(value)".into()),
-        RustType::Char => (None, "char".into(), "Some(value)".into()),
+        RustType::Bool => (
+            None,
+            "bool".into(),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Static(if value {{ \"Y\" }} else {{ \"N\" }}));"
+            ),
+        ),
+        RustType::I64 => (
+            None,
+            "i64".into(),
+            format!("self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value));"),
+        ),
+        RustType::U64 => (
+            None,
+            "u64".into(),
+            format!("self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value));"),
+        ),
+        RustType::U8 => (
+            None,
+            "u8".into(),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Number(value as u32));"
+            ),
+        ),
+        RustType::Char => (
+            None,
+            "char".into(),
+            format!("self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value));"),
+        ),
         RustType::FixFloat => (
             Some("V: Into<crate::FixFloat>".into()),
             "V".into(),
-            "Some(value.into())".into(),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value.into()));"
+            ),
         ),
         RustType::FixTimestamp => (
             Some("V: Into<crate::FixTimestamp>".into()),
             "V".into(),
-            "Some(value.into())".into(),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value.into()));"
+            ),
         ),
         RustType::String => (
-            Some("V: Into<String>".into()),
+            Some("V: Into<crate::FixStr>".into()),
             "V".into(),
-            "Some(value.into())".into(),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value.into()));"
+            ),
         ),
-        RustType::Enum(e) => (None, format!("super::enums::{e}"), "Some(value)".into()),
+        RustType::Enum(e) => (
+            None,
+            format!("super::enums::{e}"),
+            format!(
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Static(value.as_str()));"
+            ),
+        ),
         RustType::MultiEnum(e) => (
             Some(format!("V: IntoIterator<Item = super::enums::{e}>")),
             "V".into(),
-            "value.into_iter().collect()".into(),
+            format!("self.data.set_multi_enum({slot}, {tag}, value.into_iter().map(|v| v.as_str()));"),
         ),
-    }
-}
-
-fn emit_write_item(out: &mut String, it: &StructItem) {
-    match &it.kind {
-        ItemKind::Field {
-            tag,
-            rust_type,
-            auto_len_for_data,
-            ..
-        } => match rust_type {
-            RustType::MultiEnum(_) => {
-                writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
-                writeln!(
-                    out,
-                    "                let joined = self.{}.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(\" \");",
-                    it.ident
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "                out.push(crate::Field::new({tag}, joined));"
-                )
-                .unwrap();
-                writeln!(out, "            }}").unwrap();
-            }
-            _ => {
-                if let Some(data_ident) = auto_len_for_data {
-                    writeln!(out, "            if let Some(v) = self.{} {{", it.ident).unwrap();
-                    writeln!(
-                        out,
-                        "                out.push(crate::Field::new({tag}, v.to_string()));"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "            }} else if let Some(ref data) = self.{data_ident} {{"
-                    )
-                    .unwrap();
-                    writeln!(
-                        out,
-                        "                out.push(crate::Field::new({tag}, data.len().to_string()));"
-                    )
-                    .unwrap();
-                    writeln!(out, "            }}").unwrap();
-                } else {
-                    let val_expr = match rust_type {
-                        RustType::Bool => "if *v { \"Y\" } else { \"N\" }",
-                        RustType::I64 | RustType::U64 | RustType::U8 | RustType::Char => {
-                            "v.to_string()"
-                        }
-                        RustType::FixFloat
-                        | RustType::FixTimestamp
-                        | RustType::String
-                        | RustType::Enum(_) => "v.as_str()",
-                        RustType::MultiEnum(_) => unreachable!(),
-                    };
-                    writeln!(out, "            if let Some(ref v) = self.{} {{", it.ident).unwrap();
-                    writeln!(
-                        out,
-                        "                out.push(crate::Field::new({tag}, {val_expr}));"
-                    )
-                    .unwrap();
-                    writeln!(out, "            }}").unwrap();
-                }
-            }
-        },
-        ItemKind::Group { num_tag, .. } => {
-            writeln!(out, "            if !self.{}.is_empty() {{", it.ident).unwrap();
-            writeln!(
-                out,
-                "                out.push(crate::Field::new({num_tag}, self.{}.len().to_string()));",
-                it.ident
-            )
-            .unwrap();
-            writeln!(out, "                for entry in &self.{} {{", it.ident).unwrap();
-            writeln!(out, "                    entry.write_fields(out);").unwrap();
-            writeln!(out, "                }}").unwrap();
-            writeln!(out, "            }}").unwrap();
-        }
     }
 }
 
@@ -1186,20 +1168,6 @@ fn to_pascal_variant(desc: &str) -> String {
         out.insert(0, 'V');
     }
     out
-}
-
-fn escape_ident(s: &str) -> String {
-    match s {
-        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" | "extern" | "false"
-        | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" | "match" | "mod" | "move"
-        | "mut" | "pub" | "ref" | "return" | "self" | "Self" | "static" | "struct" | "super"
-        | "trait" | "true" | "type" | "unsafe" | "use" | "where" | "while" | "async" | "await"
-        | "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" | "override"
-        | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try" | "gen" => {
-            format!("r#{s}")
-        }
-        _ => s.to_string(),
-    }
 }
 
 // --- Static FIX 4.4 Validator Table Generation ---

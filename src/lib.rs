@@ -6,6 +6,7 @@ pub mod validator;
 pub mod message_ref;
 pub mod fast_validator;
 pub mod fix44;
+pub(crate) mod builder;
 mod wire;
 
 pub use dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, MessageSpec, SectionSpec, SpecError};
@@ -14,20 +15,19 @@ pub use message_ref::{DecodeScratch, FieldRef, MessageRef};
 pub use validator::{Section, ValidationConfig, ValidationError, Validator};
 use std::borrow::Cow;
 use std::fmt;
-use std::fmt::Write;
 use std::sync::{Arc, LazyLock};
 use crate::wire::{
-    Scanner, is_valid_utc_timestamp, parse_frame_header, scan_canonical_header, scan_msg_type,
-    scan_simple_field, validate_fast_checksum, with_scratch,
+    SOH, Scanner, is_valid_utc_timestamp, parse_frame_header, push_tag_bytes,
+    push_tag_field_value, push_tag_timestamp, push_tag_u64, scan_canonical_header, scan_msg_type,
+    scan_simple_field, validate_fast_checksum, with_scratch, write_usize_ascii,
 };
 use crate::message_ref::parse_ascii_u64;
 use crate::tags::*;
 use crate::field::*;
 use time::format_description::{self, BorrowedFormatItem};
-use time::{OffsetDateTime, UtcOffset};
-pub use field::{Field, FieldValue, FixFloat, FixTimestamp};
+use time::OffsetDateTime;
+pub use field::{Field, FieldValue, FixFloat, FixStr, FixTimestamp, InlineStr};
 
-const MSG_EXTRA_SIZE: usize = 32; // number of extra bytes of the msg_len
 pub(crate) const CHECKSUM_LEN: usize = 7; // the checksum tag length
 
 pub(crate) static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
@@ -161,7 +161,7 @@ impl std::error::Error for DecodeError {}
 
 impl Message {
     pub fn new(msg_type: impl Into<Cow<'static, str>>, auth: &Auth, msg_seq_num: u64) -> Self {
-        Self::with_version(FixVersion::Fix42, msg_type, auth, msg_seq_num)
+        Self::with_version(FixVersion::Fix44, msg_type, auth, msg_seq_num)
     }
 
     pub fn with_version(
@@ -402,13 +402,17 @@ impl Message {
     }
 
 
-    /// Encodes the fix message
-    /// # Example 
+    /// Encodes the FIX message into a newly allocated `String`.
+    ///
+    /// For zero-allocation encoding in hot loops, prefer [`Message::encode_into_bytes`]
+    /// or [`Message::encode_into`].
+    ///
+    /// # Example
     /// ```
     /// use fix_protocol::{Field, Message, Auth};
     /// use fix_protocol::tags::*;
     /// use fix_protocol::msg_types::*;
-    /// 
+    ///
     /// let sender = String::from("sender");
     /// let target = String::from("target");
     /// let auth: Auth = Auth::new(sender, target);
@@ -418,36 +422,81 @@ impl Message {
     /// let wire_msg = msg.encode();
     /// ```
     pub fn encode(&self) -> String {
-        let mut message: String = String::with_capacity(128);
+        let mut buf = Vec::new();
+        self.encode_into_bytes(&mut buf);
+        String::from_utf8(buf).expect("encoded FIX message is valid UTF-8")
+    }
 
-        Self::add_tag(&mut message, MSG_TYPE, &self.msg_type);
+    /// Encodes the FIX message into `out`, clearing any previous contents and reusing capacity.
+    pub fn encode_into(&self, out: &mut String) {
+        let mut bytes = std::mem::take(out).into_bytes();
+        self.encode_into_bytes(&mut bytes);
+        *out = String::from_utf8(bytes).expect("encoded FIX message is valid UTF-8");
+    }
 
-        // auth
-        Self::add_tag(&mut message, SENDER_COMP_ID, &self.auth.inner.sender_comp_id);
-        Self::add_tag(&mut message, TARGET_COMP_ID, &self.auth.inner.target_comp_id);
+    /// Encodes the FIX message into `out` as raw wire bytes, clearing any previous contents
+    /// and reusing capacity for zero-allocation encoding in hot loops.
+    pub fn encode_into_bytes(&self, out: &mut Vec<u8>) {
+        out.clear();
+        let ver = self.version.as_str().as_bytes();
+        // Reserve enough prefix space for `8=<ver>\x019=<usize>\x01` (at most ver.len() + 26).
+        let prefix_reserve = ver.len() + 26;
+        let estimated_body =
+            64 + self.auth.sender().len() + self.auth.target().len() + self.body.len() * 16;
+        out.reserve(prefix_reserve + estimated_body + CHECKSUM_LEN);
+        out.resize(prefix_reserve, 0);
 
-        // seq num
-        Self::add_tag(&mut message, MSG_SEQ_NUM, self.msg_seq_num);
+        push_tag_bytes(out, MSG_TYPE, self.msg_type.as_bytes());
+        push_tag_bytes(out, SENDER_COMP_ID, self.auth.sender().as_bytes());
+        push_tag_bytes(out, TARGET_COMP_ID, self.auth.target().as_bytes());
+        push_tag_u64(out, MSG_SEQ_NUM, self.msg_seq_num);
+        let send_time = self.send_time.unwrap_or_else(OffsetDateTime::now_utc);
+        push_tag_timestamp(out, SENDING_TIME, send_time);
 
-        // current time
-        let current_time = self.get_current_time();
-        Self::add_tag(&mut message, SENDING_TIME, current_time);
-
-        for i in &self.body {
-            Self::add_tag(&mut message, i.tag, &i.value);
+        for field in &self.body {
+            push_tag_field_value(out, field.tag, &field.value);
         }
 
-        let size: usize = message.len();
-        let mut full_message: String = String::with_capacity(size + MSG_EXTRA_SIZE);
+        let body_len = out.len() - prefix_reserve;
+        Self::finalize_frame(out, ver, prefix_reserve, body_len);
+    }
 
-        Self::add_tag(&mut full_message, BEGIN_STRING, self.version.as_str());
-        Self::add_tag(&mut full_message, BODY_LENGTH, size);
+    #[inline]
+    pub(crate) fn finalize_frame(
+        out: &mut Vec<u8>,
+        ver: &[u8],
+        prefix_reserve: usize,
+        body_len: usize,
+    ) {
+        let mut hlen = 0usize;
+        out[hlen] = b'8';
+        out[hlen + 1] = b'=';
+        hlen += 2;
+        out[hlen..hlen + ver.len()].copy_from_slice(ver);
+        hlen += ver.len();
+        out[hlen] = SOH;
+        out[hlen + 1] = b'9';
+        out[hlen + 2] = b'=';
+        hlen += 3;
+        hlen += write_usize_ascii(&mut out[hlen..], body_len);
+        out[hlen] = SOH;
+        hlen += 1;
 
-        full_message.push_str(&message);
+        debug_assert!(hlen <= prefix_reserve);
+        out.copy_within(prefix_reserve.., hlen);
+        out.truncate(hlen + body_len);
 
-        let checksum: u8 = Self::calculate_checksum(full_message.as_bytes());
-        let _ = write!(full_message, "{}={:03}{}", CHECK_SUM, checksum, SEPARATOR);
-        full_message
+        let checksum = Self::calculate_checksum(out);
+        let cs_bytes = [
+            b'1',
+            b'0',
+            b'=',
+            b'0' + (checksum / 100),
+            b'0' + ((checksum / 10) % 10),
+            b'0' + (checksum % 10),
+            SOH,
+        ];
+        out.extend_from_slice(&cs_bytes);
     }
 
     #[inline]
@@ -462,19 +511,6 @@ impl Message {
         acc.into_iter()
             .chain(rem.iter().copied())
             .fold(0u8, u8::wrapping_add)
-    }
-
-    fn add_tag(message: &mut String, field: u32, value: impl fmt::Display) {
-        let _ = write!(message, "{}={}{}", field, value, SEPARATOR);
-    }
-
-    fn get_current_time(&self) -> impl fmt::Display {
-        let time = self
-            .send_time
-            .unwrap_or_else(OffsetDateTime::now_utc)
-            .to_offset(UtcOffset::UTC);
-        time.format(&FIX_TIME_MS_FMT)
-            .expect("valid FIX timestamp format")
     }
 
     pub fn get_message_type(&self) -> &str {
@@ -576,11 +612,11 @@ mod tests {
         msg.set_send_time(send_time);
 
         // empty
-        assert_encode("8=FIX.4.2\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=187\u{1}", &msg);
+        assert_encode("8=FIX.4.4\u{1}9=55\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}10=189\u{1}", &msg);
         msg.add(TEST_REQ_ID, "TEST001");
 
-        assert_encode("8=FIX.4.2\u{1}9=67\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}112=TEST001\u{1}10=097\u{1}", &msg);
-        assert_eq!(msg.to_string(), "8=FIX.4.2|9=67|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|112=TEST001|10=097|");
+        assert_encode("8=FIX.4.4\u{1}9=67\u{1}35=0\u{1}49=sender\u{1}56=target\u{1}34=0\u{1}52=20270101-01:01:01.000\u{1}112=TEST001\u{1}10=099\u{1}", &msg);
+        assert_eq!(msg.to_string(), "8=FIX.4.4|9=67|35=0|49=sender|56=target|34=0|52=20270101-01:01:01.000|112=TEST001|10=099|");
     }
 
     fn assert_encode(expected: &str, msg: &Message) {

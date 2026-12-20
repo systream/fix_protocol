@@ -658,3 +658,169 @@ fn is_valid_month_year(b: &[u8]) -> bool {
         _ => is_valid_date_yyyymmdd(b),
     }
 }
+
+// --- Fast, allocation-free ASCII wire encoding helpers ---
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+#[inline]
+pub(crate) fn format_u64_buf(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let mut i = 20usize;
+    while n >= 100 {
+        let d = ((n % 100) * 2) as usize;
+        n /= 100;
+        i -= 2;
+        buf[i] = DEC_DIGITS_LUT[d];
+        buf[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 10 {
+        i -= 1;
+        buf[i] = b'0' + (n as u8);
+    } else {
+        let d = (n * 2) as usize;
+        i -= 2;
+        buf[i] = DEC_DIGITS_LUT[d];
+        buf[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    &buf[i..]
+}
+
+#[inline]
+pub(crate) fn format_i64_buf(n: i64, buf: &mut [u8; 21]) -> &[u8] {
+    let mut u = n.unsigned_abs();
+    let mut i = 21usize;
+    while u >= 100 {
+        let d = ((u % 100) * 2) as usize;
+        u /= 100;
+        i -= 2;
+        buf[i] = DEC_DIGITS_LUT[d];
+        buf[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if u < 10 {
+        i -= 1;
+        buf[i] = b'0' + (u as u8);
+    } else {
+        let d = (u * 2) as usize;
+        i -= 2;
+        buf[i] = DEC_DIGITS_LUT[d];
+        buf[i + 1] = DEC_DIGITS_LUT[d + 1];
+    }
+    if n < 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
+#[inline]
+pub(crate) fn push_u64(out: &mut Vec<u8>, n: u64) {
+    let mut buf = [0u8; 20];
+    out.extend_from_slice(format_u64_buf(n, &mut buf));
+}
+
+#[inline]
+pub(crate) fn push_u32(out: &mut Vec<u8>, n: u32) {
+    push_u64(out, n as u64);
+}
+
+#[inline]
+pub(crate) fn write_usize_ascii(dst: &mut [u8], n: usize) -> usize {
+    let mut buf = [0u8; 20];
+    let s = format_u64_buf(n as u64, &mut buf);
+    dst[..s.len()].copy_from_slice(s);
+    s.len()
+}
+
+/// Formats a UTC `OffsetDateTime` as `YYYYMMDD-HH:MM:SS.sss` in 21 ASCII bytes without allocation.
+#[inline]
+pub(crate) fn format_fix_timestamp_21(dt: OffsetDateTime) -> Option<[u8; 21]> {
+    let utc = dt.to_offset(time::UtcOffset::UTC);
+    let (year, month, day) = utc.to_calendar_date();
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    let y = year as usize;
+    let y_hi = (y / 100) * 2;
+    let y_lo = (y % 100) * 2;
+    let mo = (month as usize) * 2;
+    let d = (day as usize) * 2;
+    let (hour, min, sec, ms) = utc.to_hms_milli();
+    let h = (hour as usize) * 2;
+    let mi = (min as usize) * 2;
+    let s = (sec as usize) * 2;
+    let ms_hi = (ms / 100) as u8;
+    let ms_lo = ((ms % 100) as usize) * 2;
+
+    Some([
+        DEC_DIGITS_LUT[y_hi],
+        DEC_DIGITS_LUT[y_hi + 1],
+        DEC_DIGITS_LUT[y_lo],
+        DEC_DIGITS_LUT[y_lo + 1],
+        DEC_DIGITS_LUT[mo],
+        DEC_DIGITS_LUT[mo + 1],
+        DEC_DIGITS_LUT[d],
+        DEC_DIGITS_LUT[d + 1],
+        b'-',
+        DEC_DIGITS_LUT[h],
+        DEC_DIGITS_LUT[h + 1],
+        b':',
+        DEC_DIGITS_LUT[mi],
+        DEC_DIGITS_LUT[mi + 1],
+        b':',
+        DEC_DIGITS_LUT[s],
+        DEC_DIGITS_LUT[s + 1],
+        b'.',
+        b'0' + ms_hi,
+        DEC_DIGITS_LUT[ms_lo],
+        DEC_DIGITS_LUT[ms_lo + 1],
+    ])
+}
+
+#[inline]
+pub(crate) fn push_tag_bytes(out: &mut Vec<u8>, tag: u32, val: &[u8]) {
+    push_u32(out, tag);
+    out.push(b'=');
+    out.extend_from_slice(val);
+    out.push(SOH);
+}
+
+#[inline]
+pub(crate) fn push_tag_u64(out: &mut Vec<u8>, tag: u32, val: u64) {
+    push_u32(out, tag);
+    out.push(b'=');
+    push_u64(out, val);
+    out.push(SOH);
+}
+
+#[inline]
+pub(crate) fn push_tag_timestamp(out: &mut Vec<u8>, tag: u32, dt: OffsetDateTime) {
+    push_u32(out, tag);
+    out.push(b'=');
+    if let Some(buf) = format_fix_timestamp_21(dt) {
+        out.extend_from_slice(&buf);
+    } else {
+        let formatted = dt
+            .to_offset(time::UtcOffset::UTC)
+            .format(&crate::FIX_TIME_MS_FMT)
+            .expect("valid FIX timestamp format");
+        out.extend_from_slice(formatted.as_bytes());
+    }
+    out.push(SOH);
+}
+
+#[inline]
+pub(crate) fn push_tag_field_value(out: &mut Vec<u8>, tag: u32, val: &crate::FieldValue) {
+    push_u32(out, tag);
+    out.push(b'=');
+    val.write_bytes(out);
+    out.push(SOH);
+}
