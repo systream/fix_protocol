@@ -4,15 +4,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, SpecError, TagSet};
-use crate::field::{Field, SEPARATOR};
-use crate::message_ref::{MAX_FRAME_LEN, parse_ascii_u64};
-use crate::msg_types::{HEARTBEAT, LOGON};
+use crate::field::Field;
+use crate::message_ref::parse_ascii_u64;
 use crate::tags::{
     BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
     TARGET_COMP_ID,
 };
-use crate::wire::{is_valid_type_bytes, parse_utc_timestamp_direct, parse_utc_timestamp_relaxed};
-use crate::{Auth, CHECKSUM_LEN, DecodeError, FixVersion, Message};
+use crate::wire::{
+    Scanner, is_valid_type_bytes, parse_frame_header, parse_utc_timestamp_direct,
+    parse_utc_timestamp_relaxed, scan_msg_type, validate_checksum_slow, validate_fast_checksum,
+};
+use crate::{Auth, DecodeError, FixVersion, Message, intern_known_msg_type};
 
 /// Logical section of a FIX message, ordered `Header < Body < Trailer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,123 +287,29 @@ impl Validator {
 
     /// Decode and validate the next FIX message from a stream buffer, returning `(Message, bytes_consumed)`.
     pub fn decode_next(&self, raw: &str) -> Result<(Message, usize), ValidationError> {
-        if raw.is_empty() {
-            return Err(DecodeError::MalformedField(String::new()).into());
-        }
-
-        // Tag 8: BeginString (must be first)
-        let (version_tag, version_value, rest) = Message::parse_next(raw)?;
-        if version_tag != BEGIN_STRING {
-            return Err(DecodeError::MissingTag(BEGIN_STRING).into());
-        }
-        if version_value.is_empty() {
-            return Err(DecodeError::InvalidValue {
-                tag: BEGIN_STRING,
-                value: String::new(),
-            }
-            .into());
-        }
-        if self.config.validate_begin_string && version_value != self.dictionary.begin_string() {
+        let frame = parse_frame_header(raw)?;
+        if self.config.validate_begin_string && frame.begin_string != self.dictionary.begin_string() {
             return Err(ValidationError::VersionMismatch {
                 expected: self.dictionary.begin_string().to_string(),
-                actual: version_value.to_string(),
+                actual: frame.begin_string.to_string(),
             });
         }
 
-        // Tag 9: BodyLength (must be second)
-        let (msg_len_tag, msg_len_str, rest) = Message::parse_next(rest)?;
-        if msg_len_tag != BODY_LENGTH {
-            return Err(DecodeError::MissingTag(BODY_LENGTH).into());
-        }
-        if msg_len_str.is_empty() || !msg_len_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
-                tag: BODY_LENGTH,
-                value: msg_len_str.to_string(),
-            }
-            .into());
-        }
-        let msg_len: usize = msg_len_str.parse().map_err(|_| DecodeError::InvalidValue {
-            tag: BODY_LENGTH,
-            value: msg_len_str.to_string(),
-        })?;
-
-        let expected_msg_len =
-            rest.len()
-                .checked_sub(CHECKSUM_LEN)
-                .ok_or(DecodeError::InvalidBodyLength {
-                    expected: rest.len(),
-                    actual: msg_len,
-                })?;
-
-        if msg_len > expected_msg_len {
-            return Err(DecodeError::InvalidBodyLength {
-                expected: expected_msg_len,
-                actual: msg_len,
-            }
-            .into());
+        let bytes = raw.as_bytes();
+        match validate_fast_checksum(raw, bytes, frame.body_end, frame.total_len) {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.into()),
+            None => return Err(validate_checksum_slow(raw, frame.body_end, frame.total_len).into()),
         }
 
-        let header_size = raw.len() - rest.len();
-        let total_len = header_size + msg_len + CHECKSUM_LEN;
-        if total_len > MAX_FRAME_LEN
-            || !rest.is_char_boundary(msg_len)
-            || !rest.is_char_boundary(msg_len + CHECKSUM_LEN)
-        {
-            return Err(DecodeError::InvalidValue {
-                tag: BODY_LENGTH,
-                value: msg_len_str.to_string(),
-            }
-            .into());
-        }
-        let frame = &rest[..msg_len + CHECKSUM_LEN];
-
-        // Tag 35: MsgType (must be third)
-        let (msg_type_tag, msg_type_str, frame_rest) = Message::parse_next(frame)?;
-        if msg_type_tag != MSG_TYPE {
-            return Err(DecodeError::MissingTag(MSG_TYPE).into());
-        }
-        if msg_type_str.is_empty() {
-            return Err(DecodeError::InvalidValue {
-                tag: MSG_TYPE,
-                value: String::new(),
-            }
-            .into());
-        }
-
+        let (msg_type_str, body_pos) = scan_msg_type(raw, bytes, frame.header_size, frame.body_end)?;
         let msg_spec = self
             .dictionary
             .message(msg_type_str)
             .ok_or_else(|| ValidationError::UnknownMsgType(msg_type_str.to_string()))?;
 
         // Tokenize all remaining fields with LENGTH -> DATA awareness (zero value allocations).
-        let mut raw_fields = self.tokenize_frame(frame_rest)?;
-
-        // Pop and validate CheckSum (tag 10, must be last).
-        let (checksum_tag, checksum_str) = raw_fields
-            .pop()
-            .ok_or(DecodeError::MissingTag(CHECK_SUM))?;
-        if checksum_tag != CHECK_SUM {
-            return Err(DecodeError::MissingTag(CHECK_SUM).into());
-        }
-        if checksum_str.len() != 3 || !checksum_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
-                tag: CHECK_SUM,
-                value: checksum_str.to_string(),
-            }
-            .into());
-        }
-        let checksum_actual: u8 = checksum_str.parse().map_err(|_| DecodeError::InvalidValue {
-            tag: CHECK_SUM,
-            value: checksum_str.to_string(),
-        })?;
-        let checksum_expected = Message::calculate_checksum(&raw.as_bytes()[..header_size + msg_len]);
-        if checksum_expected != checksum_actual {
-            return Err(DecodeError::InvalidChecksum {
-                expected: checksum_expected,
-                actual: checksum_actual,
-            }
-            .into());
-        }
+        let raw_fields = self.tokenize_frame(raw, body_pos, frame.body_end)?;
 
         // Validate message structure, section ordering, repeating groups, field types, and enums.
         self.validate_fields(&raw_fields, msg_type_str, msg_spec)?;
@@ -452,16 +360,11 @@ impl Validator {
         }
 
         let seq_str = msg_seq_num_str.ok_or(DecodeError::MissingTag(MSG_SEQ_NUM))?;
-        if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(DecodeError::InvalidValue {
+        let msg_seq_num = parse_ascii_u64(seq_str.as_bytes()).ok_or_else(|| {
+            DecodeError::InvalidValue {
                 tag: MSG_SEQ_NUM,
                 value: seq_str.to_string(),
             }
-            .into());
-        }
-        let msg_seq_num: u64 = seq_str.parse().map_err(|_| DecodeError::InvalidValue {
-            tag: MSG_SEQ_NUM,
-            value: seq_str.to_string(),
         })?;
 
         let send_time = match sending_time_str {
@@ -481,14 +384,13 @@ impl Validator {
         };
 
         let auth = Auth::new(sender_comp_id.to_string(), target_comp_id.to_string());
-        let msg_type = match msg_type_str {
-            HEARTBEAT => Cow::Borrowed(HEARTBEAT),
-            LOGON => Cow::Borrowed(LOGON),
-            other => Cow::Owned(other.to_string()),
+        let msg_type = match intern_known_msg_type(msg_type_str.as_bytes()) {
+            Some(static_mt) => Cow::Borrowed(static_mt),
+            None => Cow::Owned(msg_type_str.to_string()),
         };
 
         let message = Message::from_parts(
-            FixVersion::from_begin_string(version_value),
+            FixVersion::from_begin_string(frame.begin_string),
             msg_type,
             auth,
             msg_seq_num,
@@ -496,36 +398,29 @@ impl Validator {
             send_time,
         );
 
-        Ok((message, total_len))
+        Ok((message, frame.total_len))
     }
 
-    fn tokenize_frame<'a>(&self, mut rest: &'a str) -> Result<Vec<(u32, &'a str)>, DecodeError> {
+    fn tokenize_frame<'a>(
+        &self,
+        raw: &'a str,
+        pos: usize,
+        end: usize,
+    ) -> Result<Vec<(u32, &'a str)>, DecodeError> {
         let mut fields = Vec::with_capacity(16);
-        let mut pending_data: Option<(u32, usize)> = None;
+        let mut scanner = Scanner::new(raw, pos, end);
 
-        while !rest.is_empty() {
-            if let Some((expected_data_tag, data_len)) = pending_data.take() {
-                if let Some((tag, value, next_rest)) =
-                    try_parse_data_field(rest, expected_data_tag, data_len)?
-                {
-                    fields.push((tag, value));
-                    rest = next_rest;
-                    continue;
-                }
-            }
-
-            let (tag, value, next_rest) = Message::parse_next(rest)?;
+        while !scanner.is_empty() {
+            let (tag, val_start, val_end) = scanner.next_field()?;
+            let value = &raw[val_start..val_end];
             if let Some(field_spec) = self.dictionary.field(tag)
                 && let Some(data_tag) = field_spec.associated_data_tag()
-                && !value.is_empty()
-                && value.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(len) = value.parse::<usize>()
+                && let Some(len) = parse_ascii_u64(value.as_bytes())
+                    .and_then(|n| usize::try_from(n).ok())
             {
-                pending_data = Some((data_tag, len));
+                scanner.set_pending_data(data_tag, len);
             }
-
             fields.push((tag, value));
-            rest = next_rest;
         }
 
         Ok(fields)
@@ -565,11 +460,11 @@ impl Validator {
                 return Err(ValidationError::UnknownTag(tag));
             };
 
-            let section = if header.allowed_tags().contains(tag) {
+            let section = if header.allows_tag(tag) {
                 Some(Section::Header)
-            } else if trailer.allowed_tags().contains(tag) {
+            } else if trailer.allows_tag(tag) {
                 Some(Section::Trailer)
-            } else if body.allowed_tags().contains(tag) {
+            } else if body.allows_tag(tag) {
                 Some(Section::Body)
             } else {
                 None
@@ -675,45 +570,35 @@ impl Validator {
                 }
                 entries_seen += 1;
                 entry_seen.clear();
-                *cursor += 1;
-
                 entry_seen.insert(tag);
-                if let Some(spec) = self.dictionary.field(tag) {
-                    self.validate_field_value(spec, value)?;
-                    if let Some(data_tag) = spec.associated_data_tag() {
-                        validate_length_data_pair(tag, value, data_tag, fields.get(*cursor))?;
-                    }
-                }
-                if let Some(nested) = group.find_nested_group(tag) {
-                    let nested_count = parse_group_count(tag, value)?;
-                    self.validate_group(fields, cursor, nested, nested_count)?;
-                }
             } else if entries_seen == 0 {
                 return Err(ValidationError::UnexpectedGroupDelimiter {
                     group_tag: group.num_in_group_tag(),
                     expected_delimiter: group.delimiter_tag(),
                     actual_tag: tag,
                 });
-            } else if group.allowed_tags().contains(tag) {
-                *cursor += 1;
+            } else if group.allows_tag(tag) {
                 if !entry_seen.insert(tag) {
                     return Err(ValidationError::DuplicateTag { tag });
-                }
-                if let Some(spec) = self.dictionary.field(tag) {
-                    self.validate_field_value(spec, value)?;
-                    if let Some(data_tag) = spec.associated_data_tag() {
-                        validate_length_data_pair(tag, value, data_tag, fields.get(*cursor))?;
-                    }
-                }
-                if let Some(nested) = group.find_nested_group(tag) {
-                    let nested_count = parse_group_count(tag, value)?;
-                    self.validate_group(fields, cursor, nested, nested_count)?;
                 }
             } else if self.config.allow_unknown_fields && self.dictionary.field(tag).is_none() {
                 // Unknown tag encountered while inside a group: allow and decode without breaking group state.
                 *cursor += 1;
+                continue;
             } else {
                 break;
+            }
+
+            *cursor += 1;
+            if let Some(spec) = self.dictionary.field(tag) {
+                self.validate_field_value(spec, value)?;
+                if let Some(data_tag) = spec.associated_data_tag() {
+                    validate_length_data_pair(tag, value, data_tag, fields.get(*cursor))?;
+                }
+            }
+            if let Some(nested) = group.find_nested_group(tag) {
+                let nested_count = parse_group_count(tag, value)?;
+                self.validate_group(fields, cursor, nested, nested_count)?;
             }
         }
 
@@ -808,9 +693,7 @@ fn validate_length_data_pair(
             context: format!("DATA pair for tag {len_tag}"),
         });
     }
-    if next_val.len() != expected_len {
-        return Err(DecodeError::MalformedField(format!("{next_tag}={next_val}")).into());
-    }
+    debug_assert_eq!(next_val.len(), expected_len);
     Ok(())
 }
 
@@ -823,43 +706,4 @@ fn parse_group_count(tag: u32, value: &str) -> Result<usize, ValidationError> {
             expected: FieldType::NumInGroup,
             value: value.to_string(),
         })
-}
-
-/// Attempt to parse an exact-length `DATA` field when preceded by its paired `LENGTH` field.
-/// Returns `Ok(None)` if the next tag is not `expected_data_tag`, letting the caller fall back to SOH splitting.
-fn try_parse_data_field<'a>(
-    raw: &'a str,
-    expected_data_tag: u32,
-    data_len: usize,
-) -> Result<Option<(u32, &'a str, &'a str)>, DecodeError> {
-    let eq_pos = match raw
-        .as_bytes()
-        .iter()
-        .position(|&b| b == b'=' || b == SEPARATOR as u8)
-    {
-        Some(pos) if raw.as_bytes()[pos] == b'=' => pos,
-        _ => return Ok(None),
-    };
-    let tag_str = &raw[..eq_pos];
-    let after_eq = &raw[eq_pos + 1..];
-    if tag_str.is_empty() || tag_str.starts_with('+') || tag_str.starts_with('0') {
-        return Err(DecodeError::InvalidTag(tag_str.to_string()));
-    }
-    let tag: u32 = tag_str
-        .parse()
-        .map_err(|_| DecodeError::InvalidTag(tag_str.to_string()))?;
-    if tag != expected_data_tag {
-        return Ok(None);
-    }
-
-    if after_eq.len() <= data_len
-        || !after_eq.is_char_boundary(data_len)
-        || after_eq.as_bytes()[data_len] != SEPARATOR as u8
-    {
-        return Err(DecodeError::MalformedField(raw.to_string()));
-    }
-
-    let value = &after_eq[..data_len];
-    let rest = &after_eq[data_len + 1..];
-    Ok(Some((tag, value, rest)))
 }

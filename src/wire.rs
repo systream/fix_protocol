@@ -10,7 +10,7 @@ use crate::tags::{
     BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
     TARGET_COMP_ID,
 };
-use crate::{CHECKSUM_LEN, DecodeError, EncodeError, Message};
+use crate::{Auth, CHECKSUM_LEN, DecodeError, EncodeError, Message};
 
 pub(crate) const SOH: u8 = 0x01;
 
@@ -67,13 +67,7 @@ pub(crate) fn parse_frame_header_with_hint<'a>(
     };
 
     let (msg_len, header_size) = match take_u64_field(bytes, pos, b"9=", 9) {
-        Some((len, next)) => (
-            usize::try_from(len).map_err(|_| DecodeError::InvalidValue {
-                tag: BODY_LENGTH,
-                value: len.to_string(),
-            })?,
-            next,
-        ),
+        Some((len, next)) => (len as usize, next),
         None => parse_body_length_slow(raw, pos)?,
     };
 
@@ -690,7 +684,7 @@ pub(crate) fn parse_utc_timestamp_direct(b: &[u8]) -> Option<OffsetDateTime> {
         12 => parse_ascii_u64(&t[9..12])? as u32 * 1_000_000,
         15 => parse_ascii_u64(&t[9..15])? as u32 * 1_000,
         18 => parse_ascii_u64(&t[9..18])? as u32,
-        _ => return None,
+        _ => unreachable!("is_valid_utc_timestamp checked time length"),
     };
     let time = Time::from_hms_nano(hour, min, sec.min(59), nanos).ok()?;
     Some(PrimitiveDateTime::new(date, time).assume_utc())
@@ -910,4 +904,218 @@ pub(crate) fn push_tag_field_value(out: &mut Vec<u8>, tag: u32, val: &crate::Fie
     out.push(b'=');
     val.write_bytes(out);
     out.push(SOH);
+}
+
+pub(crate) struct FrameEncodeHeader<'a> {
+    pub ver: &'a [u8],
+    pub msg_type: &'a [u8],
+    pub auth: &'a Auth,
+    pub msg_seq_num: u64,
+    pub send_time: OffsetDateTime,
+    pub body_field_count: usize,
+}
+
+/// Shared FIX frame encoder used by both [`Message`] and generated typestate builders.
+pub(crate) fn encode_frame_bytes(
+    hdr: FrameEncodeHeader<'_>,
+    out: &mut Vec<u8>,
+    write_body: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    out.clear();
+    if hdr.ver.is_empty() {
+        return Err(EncodeError::EmptyHeaderField { tag: BEGIN_STRING });
+    }
+    if hdr.ver.contains(&SOH) {
+        return Err(EncodeError::ContainsDelimiter { tag: BEGIN_STRING });
+    }
+    if hdr.msg_type.is_empty() {
+        return Err(EncodeError::EmptyHeaderField { tag: MSG_TYPE });
+    }
+    if hdr.auth.sender().is_empty() {
+        return Err(EncodeError::EmptyHeaderField { tag: SENDER_COMP_ID });
+    }
+    if hdr.auth.target().is_empty() {
+        return Err(EncodeError::EmptyHeaderField { tag: TARGET_COMP_ID });
+    }
+
+    // Reserve enough prefix space for `8=<ver>\x019=<usize>\x01` (at most ver.len() + 26).
+    let prefix_reserve = hdr.ver.len() + 26;
+    let estimated_body =
+        64 + hdr.auth.sender().len() + hdr.auth.target().len() + hdr.body_field_count * 16;
+    out.reserve(prefix_reserve + estimated_body + CHECKSUM_LEN);
+    out.resize(prefix_reserve, 0);
+
+    push_tag_bytes_checked(out, MSG_TYPE, hdr.msg_type)?;
+    push_tag_bytes_checked(out, SENDER_COMP_ID, hdr.auth.sender().as_bytes())?;
+    push_tag_bytes_checked(out, TARGET_COMP_ID, hdr.auth.target().as_bytes())?;
+    push_tag_u64(out, MSG_SEQ_NUM, hdr.msg_seq_num);
+    push_tag_timestamp_checked(out, SENDING_TIME, hdr.send_time)?;
+
+    write_body(out)?;
+
+    let body_len = out.len() - prefix_reserve;
+    Message::finalize_frame(out, hdr.ver, prefix_reserve, body_len);
+    Ok(())
+}
+
+/// Shared helper to encode into a reusable `String` buffer without extra allocation.
+pub(crate) fn encode_into_string(
+    out: &mut String,
+    encode_bytes: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<(), EncodeError> {
+    let mut bytes = std::mem::take(out).into_bytes();
+    let res = encode_bytes(&mut bytes);
+    if res.is_err() {
+        bytes.clear();
+    }
+    *out = String::from_utf8(bytes).expect("encoded FIX message is valid UTF-8");
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_scratch_reentrant_fallback() {
+        let len = with_scratch(|outer| {
+            outer.push(1, 0, 1);
+            with_scratch(|inner| {
+                inner.push(2, 0, 1);
+                inner.spans.len()
+            })
+        });
+        assert_eq!(len, 1);
+    }
+
+    #[test]
+    fn parse_frame_header_and_scanner_edge_cases() {
+        // Slow BodyLength path (>9 digits, still valid usize and within frame)
+        let raw = "8=FIX.4.4\x019=0000000005\x0135=0\x0110=000\x01";
+        let hdr = parse_frame_header(raw).unwrap();
+        assert_eq!(hdr.body_end - hdr.header_size, 5);
+
+        // Slow BodyLength overflow (>u64::MAX)
+        let overflow = "8=FIX.4.4\x019=99999999999999999999999\x0135=0\x0110=000\x01";
+        assert!(matches!(
+            parse_frame_header(overflow),
+            Err(DecodeError::InvalidValue {
+                tag: BODY_LENGTH,
+                ..
+            })
+        ));
+
+        // validate_checksum_slow with short tag 10 value
+        let short_cs = "8=FIX.4.4\x019=5\x0135=0\x0110=7\x01";
+        assert_eq!(
+            validate_checksum_slow(short_cs, 19, short_cs.len()),
+            DecodeError::InvalidValue {
+                tag: CHECK_SUM,
+                value: "7".into(),
+            }
+        );
+
+        // Scanner::next_field_with_data fallback on non-digit tag and u32-overflowing tag
+        let bad_tag = "abc=1\x01";
+        let mut sc = Scanner::new(bad_tag, 0, bad_tag.len());
+        sc.set_pending_data(96, 1);
+        assert_eq!(sc.next_field(), Err(DecodeError::InvalidTag("abc".into())));
+
+        let huge_tag = "99999999999=1\x01";
+        let mut sc2 = Scanner::new(huge_tag, 0, huge_tag.len());
+        sc2.set_pending_data(96, 1);
+        assert_eq!(
+            sc2.next_field(),
+            Err(DecodeError::InvalidTag("99999999999".into()))
+        );
+
+        // Valid 10-digit u32 tag hits parse_tag_slow Ok(t)
+        let ten_digit = "1000000000=ok\x01";
+        let (tag, s, e, next) = scan_simple_field(ten_digit, 0, ten_digit.len()).unwrap();
+        assert_eq!(tag, 1_000_000_000);
+        assert_eq!(&ten_digit[s..e], "ok");
+        assert_eq!(next, ten_digit.len());
+    }
+
+    #[test]
+    fn canonical_header_partial_bailout_on_seq_zero() {
+        let raw = "49=S\x0156=T\x0134=0\x0152=20261220-12:00:00.000\x01";
+        let mut sc = Scanner::new(raw, 0, raw.len());
+        let hdr = scan_canonical_header(&mut sc, false);
+        assert_eq!(hdr.sender_comp_id, Some("S"));
+        assert_eq!(hdr.target_comp_id, Some("T"));
+        assert_eq!(hdr.msg_seq_num, None);
+    }
+
+    #[test]
+    fn all_field_type_validators_and_timestamps() {
+        // TagNum
+        assert!(is_valid_type_bytes(FieldType::TagNum, b"35"));
+        assert!(!is_valid_type_bytes(FieldType::TagNum, b"035"));
+        assert!(!is_valid_type_bytes(FieldType::TagNum, b"0"));
+        assert!(!is_valid_type_bytes(FieldType::TagNum, b"4294967296"));
+
+        // DayOfMonth
+        assert!(is_valid_type_bytes(FieldType::DayOfMonth, b"1"));
+        assert!(is_valid_type_bytes(FieldType::DayOfMonth, b"31"));
+        assert!(!is_valid_type_bytes(FieldType::DayOfMonth, b"0"));
+        assert!(!is_valid_type_bytes(FieldType::DayOfMonth, b"32"));
+
+        // All float-family variants
+        for ft in [
+            FieldType::Float,
+            FieldType::Qty,
+            FieldType::Price,
+            FieldType::PriceOffset,
+            FieldType::Amt,
+            FieldType::Percentage,
+        ] {
+            assert!(is_valid_type_bytes(ft, b"-12.5"));
+            assert!(!is_valid_type_bytes(ft, b"abc"));
+        }
+
+        // UtcDateOnly / calendar edge cases
+        assert!(is_valid_type_bytes(FieldType::UtcDateOnly, b"20000229")); // div by 400 leap year
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"19000229")); // div by 100 non-leap
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"20240230")); // Feb 30
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"abcd0101")); // non-digit year
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"20260001")); // month 0
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"20261301")); // month 13
+        assert!(!is_valid_type_bytes(FieldType::UtcDateOnly, b"20260100")); // day 0
+
+        // UtcTimeOnly edge cases (s, ms, us, ns)
+        assert!(is_valid_type_bytes(FieldType::UtcTimeOnly, b"23:59:59"));
+        assert!(is_valid_type_bytes(FieldType::UtcTimeOnly, b"23:59:59.123"));
+        assert!(is_valid_type_bytes(FieldType::UtcTimeOnly, b"23:59:59.123456"));
+        assert!(is_valid_type_bytes(
+            FieldType::UtcTimeOnly,
+            b"23:59:59.123456789"
+        ));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"12:00"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"12-00-00"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"aa:00:00"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"24:00:00"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"12:60:00"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"12:00:61"));
+        assert!(!is_valid_type_bytes(FieldType::UtcTimeOnly, b"12:00:00.12"));
+
+        // UtcTimestamp nanoseconds direct parsing
+        let dt_ns = parse_utc_timestamp_direct(b"20261220-12:34:56.123456789").unwrap();
+        assert_eq!(dt_ns.nanosecond(), 123_456_789);
+        assert!(parse_utc_timestamp_direct(b"20261220-12:34:56.12").is_none());
+
+        // MonthYear
+        assert!(is_valid_type_bytes(FieldType::MonthYear, b"202612"));
+        assert!(is_valid_type_bytes(FieldType::MonthYear, b"202612w3"));
+        assert!(is_valid_type_bytes(FieldType::MonthYear, b"20261220"));
+        assert!(!is_valid_type_bytes(FieldType::MonthYear, b"202613w1"));
+    }
+
+    #[test]
+    fn format_i64_buf_handles_negative_values() {
+        let mut buf = [0u8; 21];
+        assert_eq!(format_i64_buf(-1, &mut buf), b"-1");
+        assert_eq!(format_i64_buf(-12345, &mut buf), b"-12345");
+        assert_eq!(format_i64_buf(i64::MIN, &mut buf), b"-9223372036854775808");
+    }
 }

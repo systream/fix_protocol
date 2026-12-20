@@ -251,3 +251,127 @@ fn sparse_builder_is_compact_and_handles_overwrites_and_direct_encoding() {
     assert_eq!(decoded_msg.msg_seq_num, 11);
     assert_eq!(decoded_msg.get_str(55), Some("AAPL"));
 }
+
+#[test]
+fn builder_non_empty_multi_enum_heap_sort_and_raw_data_edge_cases() {
+    use fix_protocol::{EncodeError, NonEmpty};
+
+    let validator = strict_validator();
+    let auth = Auth::new("BUYER".into(), "VENUE".into());
+
+    // NonEmpty::new & NonEmpty::try_from_iter (empty & non-empty)
+    assert!(NonEmpty::<u32>::try_from_iter(std::iter::empty()).is_none());
+    let ne_from_iter = NonEmpty::try_from_iter([
+        NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Bid),
+        NoMDEntryTypesEntry::new().with(MD_ENTRY_TYPE, MDEntryType::Offer),
+    ])
+    .unwrap();
+    let ne_new = NonEmpty::new(
+        InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "AAPL"),
+        [InstrmtMDReqGrpNoRelatedSymEntry::new().with(SYMBOL, "MSFT")],
+    );
+    let md_wire = MarketDataRequest::new()
+        .with(MD_REQ_ID, "MD-NE")
+        .with(
+            SUBSCRIPTION_REQUEST_TYPE,
+            SubscriptionRequestType::Snapshot,
+        )
+        .with(MARKET_DEPTH, 1)
+        .with(NO_MD_ENTRY_TYPES, ne_from_iter)
+        .with(NO_RELATED_SYM, ne_new)
+        .encode(&auth, 1);
+    assert!(validator.decode(&md_wire).is_ok());
+
+    // Multi-enum: 1 item (Static), 0 items (clears slot), and >23-byte overflow (Text)
+    let single_exec = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-S")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261220-12:00:00.000")
+        .with(ORD_TYPE, OrdType::Market)
+        .with(EXEC_INST, [ExecInst::NotHeld])
+        .into_message(&auth, 2);
+    assert_eq!(single_exec.get_str(18), Some("1"));
+
+    let cleared_exec = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-C")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261220-12:00:00.000")
+        .with(ORD_TYPE, OrdType::Market)
+        .with(EXEC_INST, [ExecInst::NotHeld])
+        .with(EXEC_INST, std::iter::empty::<ExecInst>())
+        .into_message(&auth, 3);
+    assert_eq!(cleared_exec.get_str(18), None);
+
+    let many_execs = [
+        ExecInst::NotHeld,
+        ExecInst::Work,
+        ExecInst::GoAlong,
+        ExecInst::OverTheDay,
+        ExecInst::Held,
+        ExecInst::ParticipateDoNotInitiate,
+        ExecInst::StrictScale,
+        ExecInst::TryToScale,
+        ExecInst::StayOnBidSide,
+        ExecInst::StayOnOfferSide,
+        ExecInst::NoCross,
+        ExecInst::OkToCross,
+        ExecInst::CallFirst,
+        ExecInst::PercentOfVolume,
+    ];
+    let overflow_exec = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-OV")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261220-12:00:00.000")
+        .with(ORD_TYPE, OrdType::Market)
+        .with(EXEC_INST, many_execs)
+        .into_message(&auth, 4);
+    assert!(overflow_exec.get_str(18).unwrap().len() > 23);
+    assert!(validator.decode(&overflow_exec.encode()).is_ok());
+
+    // Fast-path into_fields with Raw field (no groups / no auto_len_tag)
+    let hb_raw = Heartbeat::new()
+        .with(TEST_REQ_ID, "P1")
+        .with_raw_field(9001, "CUSTOM")
+        .into_message(&auth, 5);
+    assert_eq!(hb_raw.get_str(9001), Some("CUSTOM"));
+    assert!(validator.decode(&hb_raw.encode()).is_ok());
+
+    // Explicit RAW_DATA_LENGTH + RAW_DATA via into_message (syncs length)
+    let payload = "X\x01Y";
+    let logon_msg = Logon::new()
+        .with(ENCRYPT_METHOD, EncryptMethod::None)
+        .with(HEART_BT_INT, 30)
+        .with(RAW_DATA_LENGTH, 999)
+        .with(RAW_DATA, payload)
+        .into_message(&auth, 6);
+    assert_eq!(logon_msg.get_u32(95), Some(3));
+    assert_eq!(logon_msg.get_str(96), Some(payload));
+
+    // >32 items in builder triggers SortedOrder::Heap path during ordered wire emit
+    let mut big = NewOrderSingle::new()
+        .with(CL_ORD_ID, "ORD-BIG")
+        .with(SIDE, Side::Buy)
+        .with(TRANSACT_TIME, "20261220-12:00:00.000")
+        .with(ORD_TYPE, OrdType::Market);
+    for i in 0..35u32 {
+        big = big.add(
+            NO_PARTY_IDS,
+            NoPartyIDsEntry::new()
+                .with(PARTY_ID, format!("P{i}"))
+                .with(PARTY_ID_SOURCE, PartyIDSource::Proprietary)
+                .with(PARTY_ROLE, PartyRole::ExecutingTrader),
+        );
+    }
+    let big_wire = big.encode(&auth, 7);
+    let big_decoded = validator.decode(&big_wire).unwrap();
+    assert_eq!(big_decoded.get_u32(453), Some(35));
+
+    // try_encode_into error clears destination string
+    let mut out = String::from("dirty");
+    let bad_auth = Auth::new(String::new(), "VENUE".into());
+    assert_eq!(
+        Heartbeat::new().try_encode_into(&bad_auth, 1, &mut out),
+        Err(EncodeError::EmptyHeaderField { tag: 49 })
+    );
+    assert!(out.is_empty());
+}

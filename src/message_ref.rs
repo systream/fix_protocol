@@ -16,7 +16,7 @@ pub(crate) const MAX_FRAME_LEN: usize = i32::MAX as usize;
 /// The high bit of `end` records whether the field is a FIX `DATA` field (which may contain SOH).
 /// Lifetime-free so [`DecodeScratch`] can be reused indefinitely across decode calls with zero allocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FieldSpan {
+pub(crate) struct FieldSpan {
     pub(crate) tag: u32,
     pub(crate) start: u32,
     pub(crate) end_and_flags: u32,
@@ -91,18 +91,8 @@ pub struct FieldRef<'a> {
 
 impl<'a> FieldRef<'a> {
     #[inline]
-    pub fn new(tag: u32, value: &'a str) -> Self {
-        Self { tag, value }
-    }
-
-    #[inline]
     pub fn tag(&self) -> u32 {
         self.tag
-    }
-
-    #[inline]
-    pub fn value(&self) -> &'a str {
-        self.value
     }
 
     #[inline]
@@ -304,4 +294,51 @@ pub(crate) fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
         acc = acc.checked_mul(10)?.checked_add(d as u64)?;
     }
     Some(acc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Message;
+
+    #[test]
+    fn message_ref_and_field_ref_accessors() {
+        let body = "35=CUSTOM\x0149=S\x0156=T\x0134=9\x0152=20261220-12:00:00.000\x01112=PING\x0138=100\x01141=Y\x0143=N\x01";
+        let prefix = format!("8=FIX.4.2\x019={}\x01{body}", body.len());
+        let cs = Message::calculate_checksum(prefix.as_bytes());
+        let wire = format!("{prefix}10={cs:03}\x01");
+
+        let mut scratch = DecodeScratch::new();
+        let mref = Message::decode_ref(&wire, &mut scratch).unwrap();
+        assert_eq!(mref.version(), FixVersion::Fix42);
+        assert_eq!(mref.sending_time_raw(), Some("20261220-12:00:00.000"));
+        assert!(!mref.is_body_empty());
+        assert_eq!(mref.get_bool_yn(141), Some(true));
+        assert_eq!(mref.get_bool_yn(43), Some(false));
+        assert_eq!(mref.get_bool_yn(112), None);
+
+        let fields: Vec<FieldRef<'_>> = mref.fields().collect();
+        assert_eq!(fields.len(), 4);
+        assert_eq!(fields[0].tag(), 112);
+        assert_eq!(fields[0].as_str(), "PING");
+        assert_eq!(fields[0].as_u64(), None);
+        assert_eq!(fields[0].as_bool_yn(), None);
+        assert_eq!(fields[1].tag(), 38);
+        assert_eq!(fields[1].as_u64(), Some(100));
+        assert_eq!(fields[1].as_u32(), Some(100));
+        assert_eq!(fields[2].as_bool_yn(), Some(true));
+        assert_eq!(fields[3].as_bool_yn(), Some(false));
+
+        let owned = mref.to_owned_message();
+        assert_eq!(owned.get_message_type(), "CUSTOM");
+        assert_eq!(owned.version(), &FixVersion::Fix42);
+
+        // Empty body
+        let empty_body = "35=0\x0149=S\x0156=T\x0134=1\x01";
+        let empty_prefix = format!("8=FIX.4.4\x019={}\x01{empty_body}", empty_body.len());
+        let empty_cs = Message::calculate_checksum(empty_prefix.as_bytes());
+        let empty_wire = format!("{empty_prefix}10={empty_cs:03}\x01");
+        let empty_ref = Message::decode_ref(&empty_wire, &mut scratch).unwrap();
+        assert!(empty_ref.is_body_empty());
+    }
 }

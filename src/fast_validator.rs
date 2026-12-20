@@ -782,3 +782,77 @@ fn parse_small_u8_canonical(b: &[u8]) -> Option<u8> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockMultiStrSpec;
+
+    impl StaticSpec for MockMultiStrSpec {
+        type TagBits = [u64; 1];
+
+        const BEGIN_STRING: &'static str = "FIX.4.4";
+        const BEGIN_PREFIX: &'static [u8] = b"8=FIX.4.4\x01";
+        const FIELD_META: &'static [StaticFieldMeta] = &[];
+        const ENUM_MASKS: &'static [u128] = &[];
+        const HEADER_REQUIRED_WORD0: u64 = 0;
+        const HEADER_HAS_HIGH_REQUIRED: bool = false;
+        const HEADER_REQUIRED: &'static [u32] = &[];
+        const HEADER_GROUPS: &'static [StaticGroupSpec] = &[];
+        const TRAILER_REQUIRED_WORD0: u64 = 0;
+        const TRAILER_HAS_HIGH_REQUIRED: bool = false;
+        const TRAILER_REQUIRED: &'static [u32] = &[];
+        const TRAILER_GROUPS: &'static [StaticGroupSpec] = &[];
+
+        fn lookup_message(_msg_type: &[u8]) -> Option<&'static StaticMessageSpec> {
+            None
+        }
+
+        fn is_valid_str_enum(tag: u32, val: &[u8]) -> bool {
+            tag == 999 && matches!(val, b"AA" | b"BB")
+        }
+    }
+
+    impl TagBitset for [u64; 1] {
+        const EMPTY: Self = [0];
+        const WITH_FRAME_TAGS: Self = [0];
+        fn or_word0(&mut self, mask: u64) {
+            self[0] |= mask;
+        }
+        fn word0(&self) -> u64 {
+            self[0]
+        }
+        fn insert(&mut self, tag: u32) -> bool {
+            let bit = 1u64 << (tag & 63);
+            let existed = (self[0] & bit) != 0;
+            self[0] |= bit;
+            !existed
+        }
+        fn contains(&self, tag: u32) -> bool {
+            (self[0] & (1u64 << (tag & 63))) != 0
+        }
+    }
+
+    #[test]
+    fn parse_small_u8_canonical_and_str_multi_enum() {
+        assert_eq!(parse_small_u8_canonical(b"0"), Some(0));
+        assert_eq!(parse_small_u8_canonical(b"9"), Some(9));
+        assert_eq!(parse_small_u8_canonical(b"42"), Some(42));
+        assert_eq!(parse_small_u8_canonical(b"127"), Some(127));
+        assert_eq!(parse_small_u8_canonical(b"128"), None);
+        assert_eq!(parse_small_u8_canonical(b"01"), None);
+        assert_eq!(parse_small_u8_canonical(b"1a"), None);
+        assert_eq!(parse_small_u8_canonical(b"12a"), None);
+        assert_eq!(parse_small_u8_canonical(b""), None);
+
+        let meta = StaticFieldMeta {
+            field_type: FieldType::MultipleValueString,
+            flags: FLAG_KNOWN | FLAG_ENUM_STR,
+            aux: 0,
+        };
+        assert!(matches_enum::<MockMultiStrSpec>(999, meta, b"AA BB"));
+        assert!(!matches_enum::<MockMultiStrSpec>(999, meta, b"AA CC"));
+        assert!(!matches_enum::<MockMultiStrSpec>(999, meta, b"AA  BB"));
+    }
+}

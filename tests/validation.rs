@@ -523,3 +523,225 @@ fn invalid_xml_specs_return_spec_error() {
         Err(SpecError::InvalidFormat(_))
     ));
 }
+
+#[test]
+fn validator_api_errors_display_and_edge_cases() {
+    use std::error::Error;
+
+    // Section Display
+    assert_eq!(Section::Header.to_string(), "Header");
+    assert_eq!(Section::Body.to_string(), "Body");
+    assert_eq!(Section::Trailer.to_string(), "Trailer");
+
+    // ValidationError Display & source for every variant
+    let decode_ve = ValidationError::Decode(DecodeError::MissingTag(10));
+    assert!(decode_ve.source().is_some());
+    assert!(!decode_ve.to_string().is_empty());
+
+    let other_errs = [
+        ValidationError::VersionMismatch {
+            expected: "FIX.4.4".into(),
+            actual: "FIX.4.2".into(),
+        },
+        ValidationError::UnknownMsgType("ZZ".into()),
+        ValidationError::UnknownTag(9999),
+        ValidationError::TagNotDefinedForMessage {
+            tag: 54,
+            msg_type: "0".into(),
+        },
+        ValidationError::MissingRequiredTag {
+            tag: 108,
+            context: "Logon".into(),
+        },
+        ValidationError::DuplicateTag { tag: 112 },
+        ValidationError::InvalidSectionOrder {
+            tag: 43,
+            found: Section::Header,
+            current: Section::Body,
+        },
+        ValidationError::EmptyValue { tag: 112 },
+        ValidationError::InvalidFieldType {
+            tag: 34,
+            expected: FieldType::SeqNum,
+            value: "0".into(),
+        },
+        ValidationError::InvalidFieldValue {
+            tag: 54,
+            value: "Z".into(),
+        },
+        ValidationError::InvalidGroupCount {
+            tag: 453,
+            expected: 2,
+            actual: 1,
+        },
+        ValidationError::UnexpectedGroupDelimiter {
+            group_tag: 453,
+            expected_delimiter: 448,
+            actual_tag: 447,
+        },
+    ];
+    for e in &other_errs {
+        assert!(e.source().is_none());
+        assert!(!e.to_string().is_empty());
+    }
+
+    // Validator::from_file, dictionary(), config(), set_config(), decode trailing garbage
+    let mut v = Validator::from_file("specs/FIX44.xml").unwrap();
+    assert_eq!(v.dictionary().begin_string(), "FIX.4.4");
+    assert!(v.config().validate_begin_string);
+    v.set_config(ValidationConfig::default().with_strict_section_order(true));
+    assert!(v.config().strict_section_order);
+
+    let hb = build_fix(
+        "FIX.4.4",
+        "35=0\x0149=S\x0156=T\x0134=1\x0152=20261220-12:00:00.000\x01",
+    );
+    assert_eq!(
+        v.decode(&format!("{hb}GARBAGE")).err(),
+        Some(ValidationError::Decode(DecodeError::MalformedField(
+            "GARBAGE".into()
+        )))
+    );
+
+    // Missing required field inside a repeating group (NewOrderList 35=E, NoOrders 73 requires 11, 67, 54)
+    let missing_in_group = build_fix(
+        "FIX.4.4",
+        "35=E\x0149=S\x0156=T\x0134=1\x0152=20261220-12:00:00.000\x0166=L1\x01394=1\x0168=1\x0173=1\x0111=O1\x0154=1\x01",
+    );
+    assert_eq!(
+        v.decode(&missing_in_group).err(),
+        Some(ValidationError::MissingRequiredTag {
+            tag: 67,
+            context: "group NoOrders".into(),
+        })
+    );
+
+    // Relaxed config edge cases: empty sender/target, invalid seq_num
+    let relaxed = Validator::with_config(
+        load_fix44_dict(),
+        ValidationConfig::default()
+            .with_reject_empty_values(false)
+            .with_validate_field_types(false),
+    );
+    let empty_sender = build_fix(
+        "FIX.4.4",
+        "35=0\x0149=\x0156=T\x0134=1\x0152=20261220-12:00:00.000\x01",
+    );
+    assert_eq!(
+        relaxed.decode(&empty_sender).err(),
+        Some(ValidationError::Decode(DecodeError::InvalidValue {
+            tag: 49,
+            value: String::new(),
+        }))
+    );
+    let empty_target = build_fix(
+        "FIX.4.4",
+        "35=0\x0149=S\x0156=\x0134=1\x0152=20261220-12:00:00.000\x01",
+    );
+    assert_eq!(
+        relaxed.decode(&empty_target).err(),
+        Some(ValidationError::Decode(DecodeError::InvalidValue {
+            tag: 56,
+            value: String::new(),
+        }))
+    );
+    let bad_seq = build_fix(
+        "FIX.4.4",
+        "35=0\x0149=S\x0156=T\x0134=abc\x0152=20261220-12:00:00.000\x01",
+    );
+    assert_eq!(
+        relaxed.decode(&bad_seq).err(),
+        Some(ValidationError::Decode(DecodeError::InvalidValue {
+            tag: 34,
+            value: "abc".into(),
+        }))
+    );
+
+    // Custom XML via Validator::from_xml:
+    // - optional SendingTime (52 omitted -> send_time is None)
+    // - custom non-interned msgtype "ZZ"
+    // - required trailer tag (93)
+    // - LENGTH+DATA inside repeating group (95/96) & mismatched DATA length
+    let custom_xml = r#"
+    <fix type='FIX' major='4' minor='4'>
+      <header>
+        <field name='BeginString' required='Y'/>
+        <field name='BodyLength' required='Y'/>
+        <field name='MsgType' required='Y'/>
+        <field name='SenderCompID' required='Y'/>
+        <field name='TargetCompID' required='Y'/>
+        <field name='MsgSeqNum' required='Y'/>
+        <field name='SendingTime' required='N'/>
+      </header>
+      <trailer>
+        <field name='SignatureLength' required='Y'/>
+        <field name='Signature' required='Y'/>
+        <field name='CheckSum' required='Y'/>
+      </trailer>
+      <messages>
+        <message name='Custom' msgtype='ZZ' msgcat='app'>
+          <group name='NoItems' required='N'>
+            <field name='ItemID' required='Y'/>
+            <field name='RawDataLength' required='N'/>
+            <field name='RawData' required='N'/>
+          </group>
+        </message>
+      </messages>
+      <fields>
+        <field number='8' name='BeginString' type='STRING'/>
+        <field number='9' name='BodyLength' type='LENGTH'/>
+        <field number='10' name='CheckSum' type='STRING'/>
+        <field number='34' name='MsgSeqNum' type='SEQNUM'/>
+        <field number='35' name='MsgType' type='STRING'/>
+        <field number='49' name='SenderCompID' type='STRING'/>
+        <field number='52' name='SendingTime' type='UTCTIMESTAMP'/>
+        <field number='56' name='TargetCompID' type='STRING'/>
+        <field number='89' name='Signature' type='DATA'/>
+        <field number='93' name='SignatureLength' type='LENGTH'/>
+        <field number='95' name='RawDataLength' type='LENGTH'/>
+        <field number='96' name='RawData' type='DATA'/>
+        <field number='500' name='NoItems' type='NUMINGROUP'/>
+        <field number='501' name='ItemID' type='STRING'/>
+      </fields>
+    </fix>
+    "#;
+    let custom_v = Validator::from_xml(custom_xml).unwrap();
+
+    // Missing required trailer tag (89 comes before 93 in sorted required_tags)
+    let no_trailer = build_fix("FIX.4.4", "35=ZZ\x0149=S\x0156=T\x0134=1\x01");
+    assert_eq!(
+        custom_v.decode(&no_trailer).err(),
+        Some(ValidationError::MissingRequiredTag {
+            tag: 89,
+            context: "Trailer".into(),
+        })
+    );
+
+    // Valid custom message: omitted 52, DATA inside group, trailer 93/89
+    let ok_custom = build_fix(
+        "FIX.4.4",
+        "35=ZZ\x0149=S\x0156=T\x0134=1\x01500=1\x01501=I1\x0195=3\x0196=A\x01B\x0193=2\x0189=OK\x01",
+    );
+    let dec = custom_v.decode(&ok_custom).unwrap();
+    assert_eq!(dec.get_message_type(), "ZZ");
+    assert_eq!(dec.send_time, None);
+    assert_eq!(dec.get_str(96), Some("A\x01B"));
+
+    // Mismatched DATA length when LENGTH is non-numeric or overflows (triggers validate_length_data_pair mismatch when validate_field_types=false)
+    let mut relaxed_custom = custom_v.clone();
+    relaxed_custom.set_config(ValidationConfig::default().with_validate_field_types(false));
+    let mismatch_data = build_fix(
+        "FIX.4.4",
+        "35=ZZ\x0149=S\x0156=T\x0134=1\x0193=2\x0189=OK\x01",
+    );
+    assert!(relaxed_custom.decode(&mismatch_data).is_ok());
+
+    let bad_len_data = build_fix(
+        "FIX.4.4",
+        "35=ZZ\x0149=S\x0156=T\x0134=1\x0193=9\x0189=OK\x01",
+    );
+    assert!(matches!(
+        custom_v.decode(&bad_len_data),
+        Err(ValidationError::Decode(DecodeError::MalformedField(_)))
+    ));
+}

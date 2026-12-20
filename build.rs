@@ -1220,33 +1220,7 @@ fn emit_common_builder_methods(out: &mut String, display_version: &str) {
 }
 
 fn emit_finalizer_methods(out: &mut String, is_message: bool) {
-    let require_xml_order = if is_message { "false" } else { "true" };
-    writeln!(
-        out,
-        "        pub fn write_fields(&self, out: &mut Vec<crate::Field>) {{"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "            self.data.write_fields(out, {require_xml_order});"
-    )
-    .unwrap();
-    writeln!(out, "        }}").unwrap();
-
     if is_message {
-        writeln!(out).unwrap();
-        writeln!(
-            out,
-            "        pub fn to_message(&self, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "            self.data.to_message(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num)"
-        )
-        .unwrap();
-        writeln!(out, "        }}\n").unwrap();
-
         writeln!(
             out,
             "        pub fn into_message(self, auth: &crate::Auth, msg_seq_num: u64) -> crate::Message {{"
@@ -1405,7 +1379,7 @@ fn setter_trait_sig(
             None,
             "bool".into(),
             format!(
-                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Static(if value {{ \"Y\" }} else {{ \"N\" }}));"
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from_static(if value {{ \"Y\" }} else {{ \"N\" }}));"
             ),
         ),
         RustType::I64 => (
@@ -1422,7 +1396,7 @@ fn setter_trait_sig(
             None,
             "u8".into(),
             format!(
-                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Number(value as u32));"
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from(value as u32));"
             ),
         ),
         RustType::Char => (
@@ -1455,7 +1429,7 @@ fn setter_trait_sig(
             None,
             format!("super::enums::{e}"),
             format!(
-                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Static(value.as_str()));"
+                "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::from_static(value.as_str()));"
             ),
         ),
         RustType::MultiEnum(e) => {

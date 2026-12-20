@@ -75,10 +75,11 @@
 
 pub mod tags;
 pub mod msg_types;
-pub mod field;
-pub mod dictionary;
-pub mod validator;
-pub mod message_ref;
+mod field;
+mod dictionary;
+mod validator;
+mod message_ref;
+#[doc(hidden)]
 pub mod fast_validator;
 pub(crate) mod builder;
 mod wire;
@@ -94,15 +95,16 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 use crate::wire::{
-    SOH, Scanner, is_valid_utc_timestamp, parse_frame_header, push_tag_bytes_checked,
-    push_tag_field_value_checked, push_tag_timestamp_checked, push_tag_u64, scan_canonical_header,
-    scan_msg_type, scan_simple_field, validate_fast_checksum, with_scratch, write_usize_ascii,
+    FrameEncodeHeader, SOH, Scanner, encode_frame_bytes, encode_into_string,
+    is_valid_utc_timestamp, parse_frame_header, push_tag_field_value_checked,
+    scan_canonical_header, scan_msg_type, scan_simple_field, validate_fast_checksum, with_scratch,
+    write_usize_ascii,
 };
 use crate::message_ref::parse_ascii_u64;
 use crate::tags::*;
 use crate::field::*;
 use time::OffsetDateTime;
-pub use field::{Field, FieldValue, FixFloat, FixStr, FixTimestamp, InlineStr};
+pub use field::{Field, FieldValue, FixFloat, FixStr, FixTimestamp};
 
 pub(crate) const CHECKSUM_LEN: usize = 7; // the checksum tag length
 
@@ -496,30 +498,6 @@ impl Message {
         })
     }
 
-    pub(crate) fn parse_tag(field: &str) -> Result<(&str, &str), DecodeError> {
-        field
-            .split_once('=')
-            .ok_or_else(|| DecodeError::MalformedField(field.to_string()))
-    }
-
-    pub(crate) fn parse_next(raw: &str) -> Result<(u32, &str, &str), DecodeError> {
-        let (field, rest) = raw
-            .split_once(SEPARATOR)
-            .ok_or_else(|| DecodeError::MalformedField(raw.to_string()))?;
-        let (tag, value) = Self::parse_tag(field)?;
-        if tag.is_empty() || tag.starts_with('+') || tag.starts_with('0') {
-            return Err(DecodeError::InvalidTag(tag.to_string()));
-        }
-        let tag_num: u32 = tag
-            .parse()
-            .map_err(|_| DecodeError::InvalidTag(tag.to_string()))?;
-        if tag_num == 0 {
-            return Err(DecodeError::InvalidTag(tag.to_string()));
-        }
-        Ok((tag_num, value, rest))
-    }
-
-
     /// Encodes the FIX message into a newly allocated `String`.
     ///
     /// For zero-allocation encoding in hot loops, prefer [`Message::encode_into_bytes`]
@@ -559,13 +537,7 @@ impl Message {
 
     /// Fallibly encodes the FIX message into `out`, clearing any previous contents and reusing capacity.
     pub fn try_encode_into(&self, out: &mut String) -> Result<(), EncodeError> {
-        let mut bytes = std::mem::take(out).into_bytes();
-        let res = self.try_encode_into_bytes(&mut bytes);
-        if res.is_err() {
-            bytes.clear();
-        }
-        *out = String::from_utf8(bytes).expect("encoded FIX message is valid UTF-8");
-        res
+        encode_into_string(out, |bytes| self.try_encode_into_bytes(bytes))
     }
 
     /// Encodes the FIX message into `out` as raw wire bytes, clearing any previous contents
@@ -578,45 +550,24 @@ impl Message {
     /// Fallibly encodes the FIX message into `out` as raw wire bytes, rejecting SOH (`\x01`)
     /// in header or non-`DATA` fields and invalid timestamp years.
     pub fn try_encode_into_bytes(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        out.clear();
-        let ver = self.version.as_str().as_bytes();
-        if ver.is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: BEGIN_STRING });
-        }
-        if ver.contains(&SOH) {
-            return Err(EncodeError::ContainsDelimiter { tag: BEGIN_STRING });
-        }
-        if self.msg_type.is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: MSG_TYPE });
-        }
-        if self.auth.sender().is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: SENDER_COMP_ID });
-        }
-        if self.auth.target().is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: TARGET_COMP_ID });
-        }
-
-        // Reserve enough prefix space for `8=<ver>\x019=<usize>\x01` (at most ver.len() + 26).
-        let prefix_reserve = ver.len() + 26;
-        let estimated_body =
-            64 + self.auth.sender().len() + self.auth.target().len() + self.body.len() * 16;
-        out.reserve(prefix_reserve + estimated_body + CHECKSUM_LEN);
-        out.resize(prefix_reserve, 0);
-
-        push_tag_bytes_checked(out, MSG_TYPE, self.msg_type.as_bytes())?;
-        push_tag_bytes_checked(out, SENDER_COMP_ID, self.auth.sender().as_bytes())?;
-        push_tag_bytes_checked(out, TARGET_COMP_ID, self.auth.target().as_bytes())?;
-        push_tag_u64(out, MSG_SEQ_NUM, self.msg_seq_num);
         let send_time = self.send_time.unwrap_or_else(OffsetDateTime::now_utc);
-        push_tag_timestamp_checked(out, SENDING_TIME, send_time)?;
-
-        for field in &self.body {
-            push_tag_field_value_checked(out, field.tag, &field.value, field.is_data)?;
-        }
-
-        let body_len = out.len() - prefix_reserve;
-        Self::finalize_frame(out, ver, prefix_reserve, body_len);
-        Ok(())
+        encode_frame_bytes(
+            FrameEncodeHeader {
+                ver: self.version.as_str().as_bytes(),
+                msg_type: self.msg_type.as_bytes(),
+                auth: &self.auth,
+                msg_seq_num: self.msg_seq_num,
+                send_time,
+                body_field_count: self.body.len(),
+            },
+            out,
+            |buf| {
+                for field in &self.body {
+                    push_tag_field_value_checked(buf, field.tag, &field.value, field.is_data)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     #[inline]
@@ -1102,6 +1053,121 @@ mod tests {
             Some(DecodeError::InvalidValue {
                 tag: SENDING_TIME,
                 value: "not-a-timestamp".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn fix_version_and_error_display_coverage() {
+        for (raw, expected) in [
+            ("FIX.4.0", FixVersion::Fix40),
+            ("FIX.4.1", FixVersion::Fix41),
+            ("FIX.4.2", FixVersion::Fix42),
+            ("FIX.4.3", FixVersion::Fix43),
+            ("FIX.4.4", FixVersion::Fix44),
+            ("FIXT.1.1", FixVersion::FixT11),
+            ("FIX.5.0", FixVersion::Custom("FIX.5.0".into())),
+        ] {
+            let v = FixVersion::from(raw);
+            assert_eq!(v, expected);
+            assert_eq!(v.as_str(), raw);
+            assert_eq!(format!("{v}"), raw);
+        }
+
+        // DecodeError Display variants
+        let decode_errs = [
+            DecodeError::MalformedField("bad".into()),
+            DecodeError::InvalidTag("x".into()),
+            DecodeError::InvalidValue {
+                tag: 34,
+                value: "abc".into(),
+            },
+            DecodeError::MissingTag(10),
+            DecodeError::DuplicateTag(35),
+            DecodeError::InvalidChecksum {
+                expected: 1,
+                actual: 2,
+            },
+            DecodeError::InvalidBodyLength {
+                expected: 10,
+                actual: 20,
+            },
+        ];
+        for err in &decode_errs {
+            assert!(!err.to_string().is_empty());
+        }
+
+        // EncodeError Display variants
+        let encode_errs = [
+            EncodeError::ContainsDelimiter { tag: 58 },
+            EncodeError::EmptyHeaderField { tag: 49 },
+            EncodeError::InvalidTimestamp { tag: 52 },
+        ];
+        for err in &encode_errs {
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    fn message_mutators_encode_into_and_decode_ref_edge_cases() {
+        let auth = Auth::new("SENDER".into(), "TARGET".into());
+        let mut msg = Message::new(HEARTBEAT, &auth, 1);
+        msg.set_version(FixVersion::Fix42);
+        assert_eq!(msg.version(), &FixVersion::Fix42);
+
+        msg.set_field(TEST_REQ_ID, "FIRST");
+        assert_eq!(msg.get_str(TEST_REQ_ID), Some("FIRST"));
+        msg.set_field(TEST_REQ_ID, "SECOND");
+        assert_eq!(msg.get_str(TEST_REQ_ID), Some("SECOND"));
+        msg.add(38, 123456789012u64);
+        assert_eq!(msg.get_u64(38), Some(123456789012u64));
+        msg.add_data(96, "A\x01B");
+        assert_eq!(msg.get_str(96), Some("A\x01B"));
+        msg.remove_field(TEST_REQ_ID);
+        assert_eq!(msg.get_str(TEST_REQ_ID), None);
+
+        let mut out = String::from("stale");
+        msg.encode_into(&mut out);
+        assert!(out.starts_with("8=FIX.4.2\x01"));
+
+        // decode_ref happy & trailing bytes
+        let clean = Message::new(HEARTBEAT, &auth, 1).encode();
+        let mut scratch = DecodeScratch::new();
+        let mref = Message::decode_ref(&clean, &mut scratch).unwrap();
+        assert_eq!(mref.msg_seq_num(), 1);
+        assert_eq!(
+            Message::decode_ref(&format!("{clean}EXTRA"), &mut scratch).err(),
+            Some(DecodeError::MalformedField("EXTRA".into()))
+        );
+
+        // Empty header field validation in try_encode_into (also clears `out`)
+        let mut buf = String::from("must-clear");
+        let empty_ver = Message::with_version(FixVersion::Custom(String::new()), "0", &auth, 1);
+        assert_eq!(
+            empty_ver.try_encode_into(&mut buf),
+            Err(EncodeError::EmptyHeaderField { tag: BEGIN_STRING })
+        );
+        assert!(buf.is_empty());
+
+        let empty_mt = Message::new("", &auth, 1);
+        assert_eq!(
+            empty_mt.try_encode(),
+            Err(EncodeError::EmptyHeaderField { tag: MSG_TYPE })
+        );
+
+        let empty_sender = Auth::new(String::new(), "T".into());
+        assert_eq!(
+            Message::new("0", &empty_sender, 1).try_encode(),
+            Err(EncodeError::EmptyHeaderField {
+                tag: SENDER_COMP_ID
+            })
+        );
+
+        let empty_target = Auth::new("S".into(), String::new());
+        assert_eq!(
+            Message::new("0", &empty_target, 1).try_encode(),
+            Err(EncodeError::EmptyHeaderField {
+                tag: TARGET_COMP_ID
             })
         );
     }

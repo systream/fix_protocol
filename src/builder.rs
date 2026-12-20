@@ -3,12 +3,11 @@ use std::borrow::Cow;
 use time::OffsetDateTime;
 
 use crate::field::{FieldValue, InlineStr};
-use crate::tags::{BEGIN_STRING, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME, TARGET_COMP_ID};
 use crate::wire::{
-    SOH, push_tag_bytes_checked, push_tag_field_value_checked, push_tag_timestamp_checked,
+    FrameEncodeHeader, encode_frame_bytes, encode_into_string, push_tag_field_value_checked,
     push_tag_u64,
 };
-use crate::{Auth, CHECKSUM_LEN, EncodeError, Field, FixVersion, Message};
+use crate::{Auth, EncodeError, Field, FixVersion, Message};
 
 /// Non-empty collection guaranteed at compile time to contain at least one element.
 ///
@@ -193,7 +192,7 @@ impl SparseBuilder {
             return;
         };
         let Some(second) = iter.next() else {
-            self.set_field(slot, tag, 0, FieldValue::Static(first));
+            self.set_field(slot, tag, 0, FieldValue::from_static(first));
             return;
         };
 
@@ -233,8 +232,8 @@ impl SparseBuilder {
         }
 
         let val = match overflow {
-            Some(s) => FieldValue::Text(s),
-            None => FieldValue::Inline(
+            Some(s) => FieldValue::from(s),
+            None => FieldValue::from_inline(
                 InlineStr::try_from_str(
                     std::str::from_utf8(&stack[..len]).expect("valid UTF-8"),
                 )
@@ -331,92 +330,6 @@ impl SparseBuilder {
             let mut indices: Vec<usize> = (0..len).collect();
             indices.sort_by_key(|&i| self.items[i].sort_key());
             SortedOrder::Heap(indices)
-        }
-    }
-
-    pub(crate) fn write_fields(&self, out: &mut Vec<Field>, require_xml_order: bool) {
-        if !require_xml_order && !self.needs_ordered_emit() {
-            out.reserve(self.items.len());
-            for item in &self.items {
-                match item {
-                    BuilderSlot::Field { tag, value, .. } => {
-                        out.push(Field::new(*tag, value.clone()));
-                    }
-                    BuilderSlot::Raw(f) => out.push(f.clone()),
-                    BuilderSlot::GroupEntry { .. } => unreachable!(),
-                }
-            }
-            return;
-        }
-
-        let mut stack_buf = [0usize; 32];
-        let order = self.sorted_indices(&mut stack_buf);
-        let idxs = order.as_slice(&stack_buf);
-
-        out.reserve(idxs.len());
-        let mut i = 0;
-        while i < idxs.len() {
-            match &self.items[idxs[i]] {
-                BuilderSlot::Field {
-                    tag,
-                    auto_len_tag,
-                    value,
-                    ..
-                } => {
-                    // If the immediately following slot is a DATA field paired with this LENGTH tag,
-                    // synchronize the length value with the DATA field's actual byte length.
-                    if let Some(&next_idx) = idxs.get(i + 1)
-                        && let BuilderSlot::Field {
-                            auto_len_tag: next_len_tag,
-                            value: next_val,
-                            ..
-                        } = &self.items[next_idx]
-                        && *next_len_tag == *tag
-                    {
-                        out.push(Field::new(*tag, FieldValue::from(next_val.byte_len() as u64)));
-                        i += 1;
-                        continue;
-                    }
-                    if *auto_len_tag != 0
-                        && !matches!(out.last(), Some(prev) if prev.tag == *auto_len_tag)
-                    {
-                        out.push(Field::new(
-                            *auto_len_tag,
-                            FieldValue::from(value.byte_len() as u64),
-                        ));
-                    }
-                    if *auto_len_tag != 0 {
-                        out.push(Field::new_data(*tag, value.clone()));
-                    } else {
-                        out.push(Field::new(*tag, value.clone()));
-                    }
-                    i += 1;
-                }
-                BuilderSlot::GroupEntry { slot, num_tag, .. } => {
-                    let group_slot = *slot;
-                    let group_num_tag = *num_tag;
-                    let start = i;
-                    while i < idxs.len()
-                        && matches!(
-                            &self.items[idxs[i]],
-                            BuilderSlot::GroupEntry { slot: s, .. } if *s == group_slot
-                        )
-                    {
-                        i += 1;
-                    }
-                    let count = (i - start) as u64;
-                    out.push(Field::new(group_num_tag, FieldValue::from(count)));
-                    for &idx in &idxs[start..i] {
-                        if let BuilderSlot::GroupEntry { entry, .. } = &self.items[idx] {
-                            entry.write_fields(out, true);
-                        }
-                    }
-                }
-                BuilderSlot::Raw(f) => {
-                    out.push(f.clone());
-                    i += 1;
-                }
-            }
         }
     }
 
@@ -583,25 +496,6 @@ impl SparseBuilder {
         Ok(())
     }
 
-    pub(crate) fn to_message(
-        &self,
-        begin_string: &'static str,
-        msg_type: &'static str,
-        auth: &Auth,
-        msg_seq_num: u64,
-    ) -> Message {
-        let mut body = Vec::with_capacity(self.items.len());
-        self.write_fields(&mut body, false);
-        Message::from_parts(
-            FixVersion::from_begin_string(begin_string),
-            Cow::Borrowed(msg_type),
-            auth.clone(),
-            msg_seq_num,
-            body,
-            None,
-        )
-    }
-
     pub(crate) fn into_message(
         self,
         begin_string: &'static str,
@@ -629,40 +523,18 @@ impl SparseBuilder {
         msg_seq_num: u64,
         out: &mut Vec<u8>,
     ) -> Result<(), EncodeError> {
-        out.clear();
-        let ver = begin_string.as_bytes();
-        if ver.is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: BEGIN_STRING });
-        }
-        if ver.contains(&SOH) {
-            return Err(EncodeError::ContainsDelimiter { tag: BEGIN_STRING });
-        }
-        if msg_type.is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: MSG_TYPE });
-        }
-        if auth.sender().is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: SENDER_COMP_ID });
-        }
-        if auth.target().is_empty() {
-            return Err(EncodeError::EmptyHeaderField { tag: TARGET_COMP_ID });
-        }
-
-        let prefix_reserve = ver.len() + 26;
-        let estimated_body = 64 + auth.sender().len() + auth.target().len() + self.items.len() * 16;
-        out.reserve(prefix_reserve + estimated_body + CHECKSUM_LEN);
-        out.resize(prefix_reserve, 0);
-
-        push_tag_bytes_checked(out, MSG_TYPE, msg_type.as_bytes())?;
-        push_tag_bytes_checked(out, SENDER_COMP_ID, auth.sender().as_bytes())?;
-        push_tag_bytes_checked(out, TARGET_COMP_ID, auth.target().as_bytes())?;
-        push_tag_u64(out, MSG_SEQ_NUM, msg_seq_num);
-        push_tag_timestamp_checked(out, SENDING_TIME, OffsetDateTime::now_utc())?;
-
-        self.try_write_wire_fields(out, false)?;
-
-        let body_len = out.len() - prefix_reserve;
-        Message::finalize_frame(out, ver, prefix_reserve, body_len);
-        Ok(())
+        encode_frame_bytes(
+            FrameEncodeHeader {
+                ver: begin_string.as_bytes(),
+                msg_type: msg_type.as_bytes(),
+                auth,
+                msg_seq_num,
+                send_time: OffsetDateTime::now_utc(),
+                body_field_count: self.items.len(),
+            },
+            out,
+            |buf| self.try_write_wire_fields(buf, false),
+        )
     }
 
     pub(crate) fn try_encode_into(
@@ -673,13 +545,9 @@ impl SparseBuilder {
         msg_seq_num: u64,
         out: &mut String,
     ) -> Result<(), EncodeError> {
-        let mut bytes = std::mem::take(out).into_bytes();
-        let res = self.try_encode_into_bytes(begin_string, msg_type, auth, msg_seq_num, &mut bytes);
-        if res.is_err() {
-            bytes.clear();
-        }
-        *out = String::from_utf8(bytes).expect("encoded FIX message is valid UTF-8");
-        res
+        encode_into_string(out, |bytes| {
+            self.try_encode_into_bytes(begin_string, msg_type, auth, msg_seq_num, bytes)
+        })
     }
 
     pub(crate) fn try_encode(

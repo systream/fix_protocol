@@ -40,7 +40,7 @@ For backwards compatibility, `fix_protocol::FastValidator` is also exported at t
 
 ### Design Rules
 
-- **Compile-time typestate required fields (no `*Required` structs):** Every message and group entry starts with `::new()`, and fields are set in any order via `.with(TAG, value)` (or `.add(GROUP_TAG, entry)` for repeating groups). `into_message()` / `to_message()` / `encode()` are only available once every `required='Y'` field has been set; omitting a required field, passing an invalid tag for that message, or passing the wrong value type is a compile-time error.
+- **Compile-time typestate required fields (no `*Required` structs):** Every message and group entry starts with `::new()`, and fields are set in any order via `.with(TAG, value)` (or `.add(GROUP_TAG, entry)` for repeating groups). `into_message()` / `encode()` are only available once every `required='Y'` field has been set; omitting a required field, passing an invalid tag for that message, or passing the wrong value type is a compile-time error.
 - **Spec-accurate `BeginString` framing:** Each spec's builders automatically frame messages with that spec's `BEGIN_STRING` (e.g. `fix42::Logon` emits `8=FIX.4.2`, `fix44::Logon` emits `8=FIX.4.4`).
 - **XML-order serialization:** Calling `.with(...)` in any order still emits tags in XML specification order — ensuring repeating group delimiter tags are always emitted first.
 - **Auto `LENGTH` → `DATA` framing:** Setting a `DATA` field (e.g. `.with(RAW_DATA, ...)`) automatically emits its paired `LENGTH` tag (e.g. `95 RawDataLength`) unless you set it explicitly.

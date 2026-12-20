@@ -250,3 +250,80 @@ fn fast_validator_error_parity_with_runtime_validator() {
         })
     );
 }
+
+#[test]
+fn fast_validator_config_owned_stream_out_of_order_headers_and_group_required() {
+    let mut fast = FastValidator::new();
+    assert!(fast.config().validate_begin_string);
+    assert!(format!("{fast:?}").contains("FIX.4.4"));
+
+    fast.set_config(ValidationConfig::default().with_strict_section_order(true));
+    let fast_clone = fast.clone();
+    assert!(fast_clone.config().strict_section_order);
+
+    let auth = Auth::new("C".into(), "S".into());
+    let hb1 = Heartbeat::new().with(TEST_REQ_ID, "ONE").encode(&auth, 1);
+    let hb2 = Heartbeat::new().with(TEST_REQ_ID, "TWO").encode(&auth, 2);
+
+    // decode_ref trailing bytes error
+    let mut scratch = DecodeScratch::new();
+    assert_eq!(
+        fast.decode_ref(&format!("{hb1}EXTRA"), &mut scratch).err(),
+        Some(ValidationError::Decode(DecodeError::MalformedField(
+            "EXTRA".into()
+        )))
+    );
+
+    // decode_next owned streaming API
+    let stream = format!("{hb1}{hb2}");
+    let (m1, len1) = fast.decode_next(&stream).unwrap();
+    assert_eq!(m1.get_str(112), Some("ONE"));
+    let (m2, len2) = fast.decode_next(&stream[len1..]).unwrap();
+    assert_eq!(m2.get_str(112), Some("TWO"));
+    assert_eq!(len1 + len2, stream.len());
+
+    // Out-of-order core header fields (bypasses scan_canonical_header fast path -> exercises handle_core_header_field)
+    let reordered = build_fix(
+        "FIX.4.4",
+        "35=0\x0152=20261220-12:00:00.000\x0134=5\x0156=T\x0149=S\x01",
+    );
+    let dec = fast.decode(&reordered).unwrap();
+    assert_eq!(dec.msg_seq_num, 5);
+    assert_eq!(dec.auth().sender(), "S");
+    assert_eq!(dec.auth().target(), "T");
+
+    let reordered_seq0 = build_fix(
+        "FIX.4.4",
+        "35=0\x0152=20261220-12:00:00.000\x0134=0\x0156=T\x0149=S\x01",
+    );
+    assert!(matches!(
+        fast.decode(&reordered_seq0),
+        Err(ValidationError::InvalidFieldType { tag: 34, .. })
+    ));
+
+    // Missing required field in repeating group: both intermediate entry and final entry
+    // NewOrderList (35=E): NoOrders (73) requires ClOrdID (11), ListSeqNo (67), Side (54).
+    let missing_first_entry = build_fix(
+        "FIX.4.4",
+        "35=E\x0149=S\x0156=T\x0134=1\x0152=20261220-12:00:00.000\x0166=L1\x01394=1\x0168=2\x0173=2\x0111=O1\x0154=1\x0111=O2\x0167=2\x0154=1\x01",
+    );
+    assert_eq!(
+        fast.decode(&missing_first_entry).err(),
+        Some(ValidationError::MissingRequiredTag {
+            tag: 67,
+            context: "group NoOrders".into(),
+        })
+    );
+
+    let missing_last_entry = build_fix(
+        "FIX.4.4",
+        "35=E\x0149=S\x0156=T\x0134=1\x0152=20261220-12:00:00.000\x0166=L1\x01394=1\x0168=1\x0173=1\x0111=O1\x0154=1\x01",
+    );
+    assert_eq!(
+        fast.decode(&missing_last_entry).err(),
+        Some(ValidationError::MissingRequiredTag {
+            tag: 67,
+            context: "group NoOrders".into(),
+        })
+    );
+}

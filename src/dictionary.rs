@@ -53,7 +53,7 @@ impl From<roxmltree::Error> for SpecError {
 
 /// Compact O(1) tag membership set backed by a 1024-bit inline bitset plus sorted overflow.
 #[derive(Debug, Clone, Default)]
-pub struct TagSet {
+pub(crate) struct TagSet {
     bits: [u64; BITSET_WORDS],
     extra: Vec<u32>,
 }
@@ -166,7 +166,7 @@ impl FieldType {
         }
     }
 
-    pub fn is_multiple_value(self) -> bool {
+    pub(crate) fn is_multiple_value(self) -> bool {
         matches!(self, FieldType::MultipleValueString)
     }
 }
@@ -274,8 +274,9 @@ impl GroupSpec {
         self.delimiter_tag
     }
 
-    pub fn allowed_tags(&self) -> &TagSet {
-        &self.allowed_tags
+    #[inline]
+    pub fn allows_tag(&self, tag: u32) -> bool {
+        self.allowed_tags.contains(tag)
     }
 
     pub fn required_tags(&self) -> &[u32] {
@@ -301,8 +302,9 @@ pub struct SectionSpec {
 }
 
 impl SectionSpec {
-    pub fn allowed_tags(&self) -> &TagSet {
-        &self.allowed_tags
+    #[inline]
+    pub fn allows_tag(&self, tag: u32) -> bool {
+        self.allowed_tags.contains(tag)
     }
 
     pub fn required_tags(&self) -> &[u32] {
@@ -764,4 +766,164 @@ fn expand_children<'a>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error;
+
+    #[test]
+    fn spec_error_display_and_source() {
+        let io_err = Dictionary::from_file("specs/DOES_NOT_EXIST_XYZ.xml").unwrap_err();
+        assert!(matches!(io_err, SpecError::Io(_)));
+        assert!(!io_err.to_string().is_empty());
+        assert!(io_err.source().is_some());
+
+        let xml_err = Dictionary::from_xml("<fix><broken>").unwrap_err();
+        assert!(matches!(xml_err, SpecError::Xml(_)));
+        assert!(!xml_err.to_string().is_empty());
+        assert!(xml_err.source().is_some());
+
+        let fmt_err = Dictionary::from_xml("<notfix/>").unwrap_err();
+        assert!(matches!(fmt_err, SpecError::InvalidFormat(_)));
+        assert!(!fmt_err.to_string().is_empty());
+        assert!(fmt_err.source().is_none());
+    }
+
+    #[test]
+    fn tag_set_overflow_and_field_type_display() {
+        let mut set = TagSet::new();
+        assert!(set.insert(2000));
+        assert!(!set.insert(2000)); // duplicate overflow insert
+        assert!(set.insert(1500)); // sorted insert before 2000
+        assert!(set.contains(1500));
+        assert!(set.contains(2000));
+        assert!(!set.contains(1750));
+
+        assert_eq!(FieldType::parse("TAGNUM").unwrap(), FieldType::TagNum);
+
+        let all_types = [
+            (FieldType::Int, "INT"),
+            (FieldType::Length, "LENGTH"),
+            (FieldType::NumInGroup, "NUMINGROUP"),
+            (FieldType::SeqNum, "SEQNUM"),
+            (FieldType::TagNum, "TAGNUM"),
+            (FieldType::DayOfMonth, "DAYOFMONTH"),
+            (FieldType::Float, "FLOAT"),
+            (FieldType::Qty, "QTY"),
+            (FieldType::Price, "PRICE"),
+            (FieldType::PriceOffset, "PRICEOFFSET"),
+            (FieldType::Amt, "AMT"),
+            (FieldType::Percentage, "PERCENTAGE"),
+            (FieldType::Char, "CHAR"),
+            (FieldType::Boolean, "BOOLEAN"),
+            (FieldType::String, "STRING"),
+            (FieldType::MultipleValueString, "MULTIPLEVALUESTRING"),
+            (FieldType::Country, "COUNTRY"),
+            (FieldType::Currency, "CURRENCY"),
+            (FieldType::Exchange, "EXCHANGE"),
+            (FieldType::MonthYear, "MONTHYEAR"),
+            (FieldType::UtcTimestamp, "UTCTIMESTAMP"),
+            (FieldType::UtcTimeOnly, "UTCTIMEONLY"),
+            (FieldType::UtcDateOnly, "UTCDATEONLY"),
+            (FieldType::LocalMktDate, "LOCALMKTDATE"),
+            (FieldType::Data, "DATA"),
+        ];
+        for (ft, expected) in all_types {
+            assert_eq!(ft.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn dictionary_inspection_and_xml_edge_cases() {
+        let dict = Dictionary::from_file("specs/FIX44.xml").unwrap();
+        let sym = dict.field_by_name("Symbol").unwrap();
+        assert_eq!(sym.tag(), 55);
+        assert_eq!(sym.name(), "Symbol");
+        assert!(sym.allowed_values().is_empty());
+        assert!(sym.is_allowed_value("ANYTHING"));
+        assert_eq!(dict.tag_by_name("Symbol"), Some(55));
+
+        let side = dict.field_by_name("Side").unwrap();
+        assert!(!side.allowed_values().is_empty());
+
+        let nos = dict.message("D").unwrap();
+        assert_eq!(nos.msg_type(), "D");
+        assert_eq!(nos.msg_cat(), "app");
+        assert!(!nos.body().groups().is_empty());
+        let parties = nos.body().find_group(453).unwrap();
+        assert_eq!(parties.name(), "NoPartyIDs");
+        assert!(!parties.nested_groups().is_empty());
+
+        // Non-field/non-message/unknown child elements, group-first delimiter, sparse high tag (>2048)
+        let custom_xml = r#"
+        <fix type='FIX' major='4' minor='4'>
+          <header>
+            <field name='BeginString' required='Y'/>
+            <field name='BodyLength' required='Y'/>
+            <field name='MsgType' required='Y'/>
+            <field name='SenderCompID' required='Y'/>
+            <field name='TargetCompID' required='Y'/>
+            <field name='MsgSeqNum' required='Y'/>
+            <field name='UnknownLenScan'/>
+            <unknown_elem/>
+          </header>
+          <trailer>
+            <field name='CheckSum' required='Y'/>
+          </trailer>
+          <messages>
+            <ignored/>
+            <message name='Custom' msgtype='ZZ' msgcat='app'>
+              <field name='HighTag' required='N'/>
+              <group name='OuterGrp' required='N'>
+                <group name='InnerGrp' required='N'>
+                  <field name='HighTag' required='Y'/>
+                </group>
+              </group>
+            </message>
+          </messages>
+          <fields>
+            <ignored/>
+            <field number='8' name='BeginString' type='STRING'/>
+            <field number='9' name='BodyLength' type='LENGTH'/>
+            <field number='10' name='CheckSum' type='STRING'/>
+            <field number='34' name='MsgSeqNum' type='SEQNUM'/>
+            <field number='35' name='MsgType' type='STRING'/>
+            <field number='49' name='SenderCompID' type='STRING'/>
+            <field number='56' name='TargetCompID' type='STRING'/>
+            <field number='3000' name='HighTag' type='STRING'/>
+            <field number='3001' name='OuterGrp' type='NUMINGROUP'/>
+            <field number='3002' name='InnerGrp' type='NUMINGROUP'/>
+            <field number='3003' name='UnknownLenScan' type='STRING'/>
+          </fields>
+        </fix>
+        "#;
+        let custom = Dictionary::from_xml(custom_xml).unwrap();
+        assert_eq!(custom.field(3000).unwrap().name(), "HighTag");
+        let grp = custom.message("ZZ").unwrap().body().find_group(3001).unwrap();
+        assert_eq!(grp.delimiter_tag(), 3002);
+
+        // Invalid XML error paths
+        let bad_specs = [
+            // Missing required attribute on <fix>
+            "<fix type='FIX' major='4'><fields/><header/><trailer/><messages/></fix>",
+            // Invalid field number
+            "<fix major='4' minor='4'><fields><field number='abc' name='A' type='INT'/></fields><header/><trailer/><messages/></fix>",
+            // Group not found in <fields>
+            "<fix major='4' minor='4'><fields/><header><group name='MissingGrp'/></header><trailer/><messages/></fix>",
+            // Unknown field reference in message
+            "<fix major='4' minor='4'><fields/><header/><trailer/><messages><message name='M' msgtype='0'><field name='MissingField'/></message></messages></fix>",
+            // Unknown component reference
+            "<fix major='4' minor='4'><fields/><header/><trailer/><messages><message name='M' msgtype='0'><component name='MissingComp'/></message></messages></fix>",
+            // Unresolved field name in collect_length_data_pairs
+            "<fix major='4' minor='4'><fields/><header><field name='Ghost'/></header><trailer/><messages/></fix>",
+        ];
+        for bad in bad_specs {
+            assert!(
+                matches!(Dictionary::from_xml(bad), Err(SpecError::InvalidFormat(_))),
+                "expected InvalidFormat for: {bad}"
+            );
+        }
+    }
 }

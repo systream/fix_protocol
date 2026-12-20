@@ -1105,9 +1105,9 @@ fn fuzz_builder_invariants_and_injection_resistance() {
         );
     }
 
-    // 6. FieldValue::Number equals its canonical decimal string representation.
-    assert_eq!(FieldValue::Number(100), FieldValue::from("100"));
-    assert_ne!(FieldValue::Number(100), FieldValue::from("0100"));
+    // 6. Numeric FieldValue equals its canonical decimal string representation.
+    assert_eq!(FieldValue::from(100u32), FieldValue::from("100"));
+    assert_ne!(FieldValue::from(100u32), FieldValue::from("0100"));
 }
 
 /// 10. `Dictionary::from_xml` must never panic on malformed, adversarial, or randomly mutated XML.
