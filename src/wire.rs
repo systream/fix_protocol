@@ -1,16 +1,25 @@
 use std::cell::RefCell;
+use std::sync::LazyLock;
 
+use time::format_description::{self, BorrowedFormatItem};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 use crate::dictionary::FieldType;
-use crate::message_ref::{DecodeScratch, parse_ascii_u64};
+use crate::message_ref::{DecodeScratch, MAX_FRAME_LEN, parse_ascii_u64};
 use crate::tags::{
     BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
     TARGET_COMP_ID,
 };
-use crate::{CHECKSUM_LEN, DecodeError, Message};
+use crate::{CHECKSUM_LEN, DecodeError, EncodeError, Message};
 
 pub(crate) const SOH: u8 = 0x01;
+
+static FIX_TIME_SUBSEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+    format_description::parse_borrowed::<2>(
+        "[year][month][day]-[hour]:[minute]:[second].[subsecond]",
+    )
+    .expect("valid FIX subsecond timestamp format")
+});
 
 thread_local! {
     static THREAD_SCRATCH: RefCell<DecodeScratch> = RefCell::new(DecodeScratch::with_capacity(64));
@@ -58,7 +67,13 @@ pub(crate) fn parse_frame_header_with_hint<'a>(
     };
 
     let (msg_len, header_size) = match take_u64_field(bytes, pos, b"9=", 9) {
-        Some((len, next)) => (len as usize, next),
+        Some((len, next)) => (
+            usize::try_from(len).map_err(|_| DecodeError::InvalidValue {
+                tag: BODY_LENGTH,
+                value: len.to_string(),
+            })?,
+            next,
+        ),
         None => parse_body_length_slow(raw, pos)?,
     };
 
@@ -77,11 +92,22 @@ pub(crate) fn parse_frame_header_with_hint<'a>(
     }
 
     let body_end = header_size + msg_len;
+    let total_len = body_end + CHECKSUM_LEN;
+    if total_len > MAX_FRAME_LEN
+        || !raw.is_char_boundary(body_end)
+        || !raw.is_char_boundary(total_len)
+    {
+        return Err(DecodeError::InvalidValue {
+            tag: BODY_LENGTH,
+            value: msg_len.to_string(),
+        });
+    }
+
     Ok(FrameHeader {
         begin_string,
         header_size,
         body_end,
-        total_len: body_end + CHECKSUM_LEN,
+        total_len,
     })
 }
 
@@ -130,11 +156,13 @@ fn scan_required_frame_field(
 #[inline(never)]
 fn parse_body_length_slow(raw: &str, pos: usize) -> Result<(usize, usize), DecodeError> {
     let (val, header_size) = scan_required_frame_field(raw, pos, raw.len(), BODY_LENGTH)?;
-    let len = parse_ascii_u64(val.as_bytes()).ok_or_else(|| DecodeError::InvalidValue {
-        tag: BODY_LENGTH,
-        value: val.to_string(),
-    })?;
-    Ok((len as usize, header_size))
+    let len = parse_ascii_u64(val.as_bytes())
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| DecodeError::InvalidValue {
+            tag: BODY_LENGTH,
+            value: val.to_string(),
+        })?;
+    Ok((len, header_size))
 }
 
 /// Fast 7-byte checksum validation (`10=xxx\x01`).
@@ -351,31 +379,39 @@ impl<'a> Scanner<'a> {
 
         let start = self.pos;
         let bytes = self.bytes;
-        let mut i = start;
-        let mut tag = 0u32;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b == b'=' {
-                if i > start && tag == expected_tag {
-                    let val_start = i + 1;
-                    let val_end = val_start + data_len;
-                    if val_end >= bytes.len()
-                        || !self.raw.is_char_boundary(val_end)
-                        || bytes[val_end] != SOH
-                    {
-                        return Err(malformed_field(self.raw, start, bytes.len()));
+        if start < bytes.len() && bytes[start] != b'0' {
+            let mut i = start;
+            let mut tag = 0u32;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'=' {
+                    if i > start && tag == expected_tag {
+                        let val_start = i + 1;
+                        let Some(val_end) = val_start.checked_add(data_len) else {
+                            return Err(malformed_field(self.raw, start, bytes.len()));
+                        };
+                        if val_end >= bytes.len()
+                            || !self.raw.is_char_boundary(val_end)
+                            || bytes[val_end] != SOH
+                        {
+                            return Err(malformed_field(self.raw, start, bytes.len()));
+                        }
+                        self.pos = val_end + 1;
+                        return Ok((tag, val_start, val_end));
                     }
-                    self.pos = val_end + 1;
-                    return Ok((tag, val_start, val_end));
+                    break;
                 }
-                break;
+                let d = b.wrapping_sub(b'0');
+                if d > 9 {
+                    break;
+                }
+                let Some(next_tag) = tag.checked_mul(10).and_then(|t| t.checked_add(d as u32))
+                else {
+                    break;
+                };
+                tag = next_tag;
+                i += 1;
             }
-            let d = b.wrapping_sub(b'0');
-            if d > 9 {
-                break;
-            }
-            tag = tag.saturating_mul(10).saturating_add(d as u32);
-            i += 1;
         }
         let (tag, v_start, v_end, next_pos) = scan_simple_bytes(self.raw, bytes, start)?;
         self.pos = next_pos;
@@ -412,7 +448,7 @@ fn scan_simple_bytes(
         }
         if b == b'=' {
             let digits = i - pos;
-            let tag_u32 = if digits > 0 && digits <= 9 && tag != 0 {
+            let tag_u32 = if digits > 0 && digits <= 9 && bytes[pos] != b'0' {
                 tag as u32
             } else {
                 parse_tag_slow(raw, pos, i)?
@@ -462,6 +498,9 @@ fn find_soh(haystack: &[u8]) -> Option<usize> {
 #[inline(never)]
 fn parse_tag_slow(raw: &str, start: usize, end: usize) -> Result<u32, DecodeError> {
     let s = &raw[start..end];
+    if s.starts_with('0') {
+        return Err(DecodeError::InvalidTag(s.to_string()));
+    }
     match s.parse::<u32>() {
         Ok(t) if t != 0 => Ok(t),
         _ => Err(DecodeError::InvalidTag(s.to_string())),
@@ -499,9 +538,17 @@ pub(crate) fn is_valid_type_bytes(field_type: FieldType, b: &[u8]) -> bool {
             let digits = b.strip_prefix(b"-").unwrap_or(b);
             !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
         }
-        FieldType::Length => !b.is_empty() && b.iter().all(u8::is_ascii_digit),
-        FieldType::NumInGroup | FieldType::SeqNum => is_positive_int(b),
-        FieldType::TagNum => is_positive_int(b) && b[0] != b'0',
+        FieldType::Length => parse_ascii_u64(b)
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some(),
+        FieldType::NumInGroup => parse_ascii_u64(b)
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some_and(|n| n > 0),
+        FieldType::SeqNum => parse_ascii_u64(b).is_some_and(|n| n > 0),
+        FieldType::TagNum => {
+            !b.starts_with(b"0")
+                && parse_ascii_u64(b).is_some_and(|n| n > 0 && n <= u32::MAX as u64)
+        }
         FieldType::DayOfMonth => parse_ascii_u64(b).is_some_and(|d| (1..=31).contains(&d)),
         FieldType::Float
         | FieldType::Qty
@@ -528,19 +575,7 @@ pub(crate) fn is_valid_type_bytes(field_type: FieldType, b: &[u8]) -> bool {
 }
 
 #[inline]
-fn is_positive_int(b: &[u8]) -> bool {
-    let mut non_zero = false;
-    for &c in b {
-        if !c.is_ascii_digit() {
-            return false;
-        }
-        non_zero |= c != b'0';
-    }
-    non_zero
-}
-
-#[inline]
-fn is_fix_float(b: &[u8]) -> bool {
+pub(crate) fn is_fix_float(b: &[u8]) -> bool {
     let body = b.strip_prefix(b"-").unwrap_or(b);
     let mut saw_dot = false;
     let mut saw_digit = false;
@@ -557,7 +592,11 @@ fn is_fix_float(b: &[u8]) -> bool {
 #[inline(always)]
 fn parse_2_digits(a: u8, b: u8) -> Option<u8> {
     let (d0, d1) = (a.wrapping_sub(b'0'), b.wrapping_sub(b'0'));
-    (d0 <= 9 && d1 <= 9).then_some(d0 * 10 + d1)
+    if d0 <= 9 && d1 <= 9 {
+        Some(d0 * 10 + d1)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -655,6 +694,18 @@ pub(crate) fn parse_utc_timestamp_direct(b: &[u8]) -> Option<OffsetDateTime> {
     };
     let time = Time::from_hms_nano(hour, min, sec.min(59), nanos).ok()?;
     Some(PrimitiveDateTime::new(date, time).assume_utc())
+}
+
+/// Relaxed FIX UTC timestamp parser allowing arbitrary subsecond digit counts (for `validate_field_types = false`).
+#[cold]
+#[inline(never)]
+pub(crate) fn parse_utc_timestamp_relaxed(s: &str) -> Option<OffsetDateTime> {
+    if let Some(dt) = parse_utc_timestamp_direct(s.as_bytes()) {
+        return Some(dt);
+    }
+    PrimitiveDateTime::parse(s, &FIX_TIME_SUBSEC_FMT)
+        .ok()
+        .map(PrimitiveDateTime::assume_utc)
 }
 
 #[inline]
@@ -795,6 +846,49 @@ pub(crate) fn format_fix_timestamp_21(dt: OffsetDateTime) -> Option<[u8; 21]> {
 }
 
 #[inline]
+pub(crate) fn push_tag_bytes_checked(
+    out: &mut Vec<u8>,
+    tag: u32,
+    val: &[u8],
+) -> Result<(), EncodeError> {
+    if val.contains(&SOH) {
+        return Err(EncodeError::ContainsDelimiter { tag });
+    }
+    push_tag_bytes(out, tag, val);
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn push_tag_timestamp_checked(
+    out: &mut Vec<u8>,
+    tag: u32,
+    dt: OffsetDateTime,
+) -> Result<(), EncodeError> {
+    let Some(buf) = format_fix_timestamp_21(dt) else {
+        return Err(EncodeError::InvalidTimestamp { tag });
+    };
+    push_u32(out, tag);
+    out.push(b'=');
+    out.extend_from_slice(&buf);
+    out.push(SOH);
+    Ok(())
+}
+
+#[inline]
+pub(crate) fn push_tag_field_value_checked(
+    out: &mut Vec<u8>,
+    tag: u32,
+    val: &crate::FieldValue,
+    is_data: bool,
+) -> Result<(), EncodeError> {
+    if !is_data && val.contains_soh() {
+        return Err(EncodeError::ContainsDelimiter { tag });
+    }
+    push_tag_field_value(out, tag, val);
+    Ok(())
+}
+
+#[inline]
 pub(crate) fn push_tag_bytes(out: &mut Vec<u8>, tag: u32, val: &[u8]) {
     push_u32(out, tag);
     out.push(b'=');
@@ -807,22 +901,6 @@ pub(crate) fn push_tag_u64(out: &mut Vec<u8>, tag: u32, val: u64) {
     push_u32(out, tag);
     out.push(b'=');
     push_u64(out, val);
-    out.push(SOH);
-}
-
-#[inline]
-pub(crate) fn push_tag_timestamp(out: &mut Vec<u8>, tag: u32, dt: OffsetDateTime) {
-    push_u32(out, tag);
-    out.push(b'=');
-    if let Some(buf) = format_fix_timestamp_21(dt) {
-        out.extend_from_slice(&buf);
-    } else {
-        let formatted = dt
-            .to_offset(time::UtcOffset::UTC)
-            .format(&crate::FIX_TIME_MS_FMT)
-            .expect("valid FIX timestamp format");
-        out.extend_from_slice(formatted.as_bytes());
-    }
     out.push(SOH);
 }
 

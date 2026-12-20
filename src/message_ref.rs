@@ -5,14 +5,38 @@ use time::OffsetDateTime;
 use crate::wire::parse_utc_timestamp_direct;
 use crate::{Auth, Field, FixVersion, Message, intern_known_msg_type};
 
+const DATA_FLAG_BIT: u32 = 1 << 31;
+const OFFSET_MASK: u32 = !DATA_FLAG_BIT;
+
+/// Maximum wire buffer length supported by [`DecodeScratch`] (`i32::MAX`, ~2 GiB).
+pub(crate) const MAX_FRAME_LEN: usize = i32::MAX as usize;
+
 /// Compact 12-byte offset entry storing a field's tag and byte slice span inside the wire buffer.
 ///
+/// The high bit of `end` records whether the field is a FIX `DATA` field (which may contain SOH).
 /// Lifetime-free so [`DecodeScratch`] can be reused indefinitely across decode calls with zero allocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FieldSpan {
     pub(crate) tag: u32,
     pub(crate) start: u32,
-    pub(crate) end: u32,
+    pub(crate) end_and_flags: u32,
+}
+
+impl FieldSpan {
+    #[inline(always)]
+    pub(crate) fn start(self) -> usize {
+        self.start as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn end(self) -> usize {
+        (self.end_and_flags & OFFSET_MASK) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_data(self) -> bool {
+        (self.end_and_flags & DATA_FLAG_BIT) != 0
+    }
 }
 
 /// Reusable scratch buffer for zero-allocation FIX decoding into [`MessageRef`].
@@ -43,10 +67,17 @@ impl DecodeScratch {
 
     #[inline]
     pub(crate) fn push(&mut self, tag: u32, start: usize, end: usize) {
+        self.push_with_data_flag(tag, start, end, false);
+    }
+
+    #[inline]
+    pub(crate) fn push_with_data_flag(&mut self, tag: u32, start: usize, end: usize, is_data: bool) {
+        debug_assert!(start <= MAX_FRAME_LEN && end <= MAX_FRAME_LEN && start <= end);
+        let end_and_flags = (end as u32) | if is_data { DATA_FLAG_BIT } else { 0 };
         self.spans.push(FieldSpan {
             tag,
             start: start as u32,
-            end: end as u32,
+            end_and_flags,
         });
     }
 }
@@ -170,8 +201,10 @@ impl<'a> MessageRef<'a> {
 
     #[inline]
     pub fn send_time(&self) -> Option<OffsetDateTime> {
-        self.sending_time_raw
-            .and_then(|s| parse_utc_timestamp_direct(s.as_bytes()))
+        self.sending_time_raw.and_then(|s| {
+            parse_utc_timestamp_direct(s.as_bytes())
+                .or_else(|| crate::wire::parse_utc_timestamp_relaxed(s))
+        })
     }
 
     #[inline]
@@ -195,7 +228,7 @@ impl<'a> MessageRef<'a> {
         let raw = self.raw;
         self.spans.iter().map(move |s| FieldRef {
             tag: s.tag,
-            value: &raw[s.start as usize..s.end as usize],
+            value: &raw[s.start()..s.end()],
         })
     }
 
@@ -205,7 +238,7 @@ impl<'a> MessageRef<'a> {
         self.spans
             .iter()
             .find(|s| s.tag == tag)
-            .map(|s| &raw[s.start as usize..s.end as usize])
+            .map(|s| &raw[s.start()..s.end()])
     }
 
     #[inline]
@@ -232,7 +265,12 @@ impl<'a> MessageRef<'a> {
         let mut body = Vec::with_capacity(self.spans.len());
         let raw = self.raw;
         for s in self.spans {
-            body.push(Field::new(s.tag, &raw[s.start as usize..s.end as usize]));
+            let val = &raw[s.start()..s.end()];
+            if s.is_data() {
+                body.push(Field::new_data(s.tag, val));
+            } else {
+                body.push(Field::new(s.tag, val));
+            }
         }
         let msg_type = match intern_known_msg_type(self.msg_type.as_bytes()) {
             Some(static_mt) => Cow::Borrowed(static_mt),

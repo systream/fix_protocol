@@ -323,7 +323,7 @@ fn generate_spec(
     writeln!(out, "pub const BEGIN_STRING: &str = {begin_string:?};\n").unwrap();
     writeln!(
         out,
-        "pub use crate::builder::{{AddGroupEntry, Missing, Set, WithField}};"
+        "pub use crate::builder::{{AddGroupEntry, Missing, NonEmpty, NonEmptyIter, Set, WithField}};"
     )
     .unwrap();
     writeln!(
@@ -675,6 +675,9 @@ fn expand_into<'a>(
             }
             "component" => {
                 let comp_name = child.attribute("name").expect("component name");
+                if visiting.contains(&comp_name) {
+                    panic!("cyclic component reference detected in XML spec: `{comp_name}`");
+                }
                 let comp_node = comp_nodes[comp_name];
                 let effective_required = parent_required && is_required(child);
                 visiting.push(comp_name);
@@ -1071,6 +1074,8 @@ fn emit_builder_struct(
             None => ("Self".to_string(), "self".to_string()),
         };
 
+        let slot_u16 = u16::try_from(slot)
+            .unwrap_or_else(|_| panic!("struct `{struct_name}` exceeds {} items", u16::MAX));
         match &it.kind {
             ItemKind::Field {
                 tag,
@@ -1080,7 +1085,7 @@ fn emit_builder_struct(
             } => {
                 let auto_len = auto_len_tag.unwrap_or(0);
                 let (extra_generic, val_ty, stmt) =
-                    setter_trait_sig(rust_type, slot as u16, *tag, auto_len);
+                    setter_trait_sig(rust_type, slot_u16, *tag, auto_len, it.required);
                 let impl_generics = format_impl_generics(&state_params, extra_generic.as_deref());
                 writeln!(
                     out,
@@ -1105,7 +1110,11 @@ fn emit_builder_struct(
                 ..
             } => {
                 let full_entry = format!("{group_prefix}{entry_struct}");
-                let iter_bound = format!("V: IntoIterator<Item = {full_entry}>");
+                let iter_bound = if it.required {
+                    format!("V: super::NonEmptyIter<{full_entry}>")
+                } else {
+                    format!("V: IntoIterator<Item = {full_entry}>")
+                };
                 let with_generics = format_impl_generics(&state_params, Some(&iter_bound));
                 writeln!(
                     out,
@@ -1121,7 +1130,7 @@ fn emit_builder_struct(
                 .unwrap();
                 writeln!(
                     out,
-                    "            self.data.set_group({slot}, {num_tag}, value.into_iter().map(|e| e.into_builder()));"
+                    "            self.data.set_group({slot_u16}, {num_tag}, value.into_iter().map(|e| e.into_builder()));"
                 )
                 .unwrap();
                 writeln!(out, "            {return_expr}").unwrap();
@@ -1143,7 +1152,7 @@ fn emit_builder_struct(
                 .unwrap();
                 writeln!(
                     out,
-                    "            self.data.add_group_entry({slot}, {num_tag}, entry.into_builder());"
+                    "            self.data.add_group_entry({slot_u16}, {num_tag}, entry.into_builder());"
                 )
                 .unwrap();
                 writeln!(out, "            {return_expr}").unwrap();
@@ -1252,6 +1261,57 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
 
         writeln!(
             out,
+            "        /// Fallibly encodes directly to wire bytes into `out`, rejecting SOH (`\\x01`) in non-`DATA` fields."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn try_encode_into_bytes(&self, auth: &crate::Auth, msg_seq_num: u64, out: &mut Vec<u8>) -> Result<(), crate::EncodeError> {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.try_encode_into_bytes(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num, out)"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
+            "        /// Fallibly encodes directly into `out`, rejecting SOH (`\\x01`) in non-`DATA` fields."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn try_encode_into(&self, auth: &crate::Auth, msg_seq_num: u64, out: &mut String) -> Result<(), crate::EncodeError> {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.try_encode_into(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num, out)"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
+            "        /// Fallibly encodes directly into a `String`, rejecting SOH (`\\x01`) in non-`DATA` fields."
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "        pub fn try_encode(&self, auth: &crate::Auth, msg_seq_num: u64) -> Result<String, crate::EncodeError> {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            self.data.try_encode(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num)"
+        )
+        .unwrap();
+        writeln!(out, "        }}\n").unwrap();
+
+        writeln!(
+            out,
             "        /// Encodes directly to wire bytes into `out` without allocating an intermediate [`crate::Message`]."
         )
         .unwrap();
@@ -1338,6 +1398,7 @@ fn setter_trait_sig(
     slot: u16,
     tag: u32,
     auto_len: u32,
+    required: bool,
 ) -> (Option<String>, String, String) {
     match rust_type {
         RustType::Bool => (
@@ -1397,11 +1458,20 @@ fn setter_trait_sig(
                 "self.data.set_field({slot}, {tag}, {auto_len}, crate::FieldValue::Static(value.as_str()));"
             ),
         ),
-        RustType::MultiEnum(e) => (
-            Some(format!("V: IntoIterator<Item = super::enums::{e}>")),
-            "V".into(),
-            format!("self.data.set_multi_enum({slot}, {tag}, value.into_iter().map(|v| v.as_str()));"),
-        ),
+        RustType::MultiEnum(e) => {
+            let bound = if required {
+                format!("V: super::NonEmptyIter<super::enums::{e}>")
+            } else {
+                format!("V: IntoIterator<Item = super::enums::{e}>")
+            };
+            (
+                Some(bound),
+                "V".into(),
+                format!(
+                    "self.data.set_multi_enum({slot}, {tag}, value.into_iter().map(|v| v.as_str()));"
+                ),
+            )
+        }
     }
 }
 
@@ -1620,7 +1690,11 @@ fn emit_static_spec_module(
                 .associated_data_field
                 .as_ref()
                 .and_then(|dn| fields_by_name.get(dn))
-                .map(|&idx| fields[idx].tag as u16)
+                .map(|&idx| {
+                    u16::try_from(fields[idx].tag).unwrap_or_else(|_| {
+                        panic!("DATA field `{}` tag {} exceeds u16::MAX", fields[idx].name, fields[idx].tag)
+                    })
+                })
                 .unwrap_or(0);
             let mut aux: u16 = 0;
             if assoc_data != 0 {
@@ -1644,7 +1718,8 @@ fn emit_static_spec_module(
                     for (w, _) in &f.values {
                         mask |= 1u128 << w.as_bytes()[0];
                     }
-                    aux = enum_masks.len() as u16;
+                    aux = u16::try_from(enum_masks.len())
+                        .expect("ENUM_MASKS index exceeds u16::MAX");
                     enum_masks.push(mask);
                     flags |= 1 << 5; // FLAG_ENUM_CHAR
                 } else if all_small_int {
@@ -1653,7 +1728,8 @@ fn emit_static_spec_module(
                         let n: u8 = w.parse().unwrap();
                         mask |= 1u128 << n;
                     }
-                    aux = enum_masks.len() as u16;
+                    aux = u16::try_from(enum_masks.len())
+                        .expect("ENUM_MASKS index exceeds u16::MAX");
                     enum_masks.push(mask);
                     flags |= 1 << 6; // FLAG_ENUM_INT
                 } else {
@@ -1937,23 +2013,25 @@ fn emit_static_group_literal(out: &mut String, g: &StaticGroupIr, bitset_words: 
     write!(out, "] }}").unwrap();
 }
 
-fn compile_static_section(
-    node: Node<'_, '_>,
+fn compile_static_section<'a>(
+    node: Node<'a, '_>,
     fields_by_name: &HashMap<String, usize>,
     fields: &[FieldDef],
-    comp_nodes: &HashMap<&str, Node<'_, '_>>,
+    comp_nodes: &HashMap<&str, Node<'a, '_>>,
     group_count_tags: &mut HashSet<u32>,
 ) -> StaticSectionIr {
     let mut allowed = Vec::new();
     let mut required = Vec::new();
     let mut groups = Vec::new();
     let mut first_tag = None;
+    let mut visiting = Vec::new();
     expand_static_children(
         node,
         true,
         fields_by_name,
         fields,
         comp_nodes,
+        &mut visiting,
         group_count_tags,
         &mut allowed,
         &mut required,
@@ -1971,11 +2049,12 @@ fn compile_static_section(
     }
 }
 
-fn compile_static_group(
-    group_node: Node<'_, '_>,
+fn compile_static_group<'a>(
+    group_node: Node<'a, '_>,
     fields_by_name: &HashMap<String, usize>,
     fields: &[FieldDef],
-    comp_nodes: &HashMap<&str, Node<'_, '_>>,
+    comp_nodes: &HashMap<&str, Node<'a, '_>>,
+    visiting: &mut Vec<&'a str>,
     group_count_tags: &mut HashSet<u32>,
 ) -> StaticGroupIr {
     let name = group_node.attribute("name").expect("group name").to_string();
@@ -1992,6 +2071,7 @@ fn compile_static_group(
         fields_by_name,
         fields,
         comp_nodes,
+        visiting,
         group_count_tags,
         &mut allowed,
         &mut required,
@@ -2013,12 +2093,13 @@ fn compile_static_group(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_static_children(
-    parent: Node<'_, '_>,
+fn expand_static_children<'a>(
+    parent: Node<'a, '_>,
     parent_required: bool,
     fields_by_name: &HashMap<String, usize>,
     fields: &[FieldDef],
-    comp_nodes: &HashMap<&str, Node<'_, '_>>,
+    comp_nodes: &HashMap<&str, Node<'a, '_>>,
+    visiting: &mut Vec<&'a str>,
     group_count_tags: &mut HashSet<u32>,
     allowed: &mut Vec<u32>,
     required: &mut Vec<u32>,
@@ -2044,6 +2125,7 @@ fn expand_static_children(
                     fields_by_name,
                     fields,
                     comp_nodes,
+                    visiting,
                     group_count_tags,
                 );
                 let num_tag = g.num_in_group_tag;
@@ -2060,20 +2142,26 @@ fn expand_static_children(
             }
             "component" => {
                 let comp_name = child.attribute("name").expect("component name");
+                if visiting.contains(&comp_name) {
+                    panic!("cyclic component reference detected in XML spec: `{comp_name}`");
+                }
                 let comp_node = comp_nodes[comp_name];
                 let eff_req = parent_required && is_required(child);
+                visiting.push(comp_name);
                 expand_static_children(
                     comp_node,
                     eff_req,
                     fields_by_name,
                     fields,
                     comp_nodes,
+                    visiting,
                     group_count_tags,
                     allowed,
                     required,
                     groups,
                     first_tag,
                 );
+                visiting.pop();
             }
             _ => {}
         }

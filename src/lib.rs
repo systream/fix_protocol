@@ -58,6 +58,20 @@
 //!     .with(ORD_TYPE, OrdType::Limit)
 //!     .into_message(&auth, 1);
 //! ```
+//!
+//! Passing an empty iterator to a required repeating group is also a compile-time error:
+//! ```compile_fail
+//! use fix_protocol::fix44::{
+//!     MARKET_DEPTH, MD_REQ_ID, MarketDataRequest, NO_MD_ENTRY_TYPES,
+//!     SUBSCRIPTION_REQUEST_TYPE, SubscriptionRequestType,
+//! };
+//!
+//! let _req = MarketDataRequest::new()
+//!     .with(MD_REQ_ID, "R1")
+//!     .with(SUBSCRIPTION_REQUEST_TYPE, SubscriptionRequestType::Snapshot)
+//!     .with(MARKET_DEPTH, 1)
+//!     .with(NO_MD_ENTRY_TYPES, std::iter::empty());
+//! ```
 
 pub mod tags;
 pub mod msg_types;
@@ -71,38 +85,26 @@ mod wire;
 
 include!(concat!(env!("OUT_DIR"), "/specs_generated.rs"));
 
+pub use builder::{NonEmpty, NonEmptyIter};
 pub use dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, MessageSpec, SectionSpec, SpecError};
 pub use fast_validator::SpecFastValidator;
 pub use message_ref::{DecodeScratch, FieldRef, MessageRef};
 pub use validator::{Section, ValidationConfig, ValidationError, Validator};
 use std::borrow::Cow;
 use std::fmt;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use crate::wire::{
-    SOH, Scanner, is_valid_utc_timestamp, parse_frame_header, push_tag_bytes,
-    push_tag_field_value, push_tag_timestamp, push_tag_u64, scan_canonical_header, scan_msg_type,
-    scan_simple_field, validate_fast_checksum, with_scratch, write_usize_ascii,
+    SOH, Scanner, is_valid_utc_timestamp, parse_frame_header, push_tag_bytes_checked,
+    push_tag_field_value_checked, push_tag_timestamp_checked, push_tag_u64, scan_canonical_header,
+    scan_msg_type, scan_simple_field, validate_fast_checksum, with_scratch, write_usize_ascii,
 };
 use crate::message_ref::parse_ascii_u64;
 use crate::tags::*;
 use crate::field::*;
-use time::format_description::{self, BorrowedFormatItem};
 use time::OffsetDateTime;
 pub use field::{Field, FieldValue, FixFloat, FixStr, FixTimestamp, InlineStr};
 
 pub(crate) const CHECKSUM_LEN: usize = 7; // the checksum tag length
-
-pub(crate) static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
-    format_description::parse_borrowed::<2>(
-        "[year][month][day]-[hour]:[minute]:[second].[subsecond digits:3]",
-    )
-    .expect("valid FIX timestamp format")
-});
-
-pub(crate) static FIX_TIME_SEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
-    format_description::parse_borrowed::<2>("[year][month][day]-[hour]:[minute]:[second]")
-        .expect("valid FIX timestamp format")
-});
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +198,7 @@ pub enum DecodeError {
     InvalidTag(String),
     InvalidValue { tag: u32, value: String },
     MissingTag(u32),
+    DuplicateTag(u32),
     InvalidChecksum { expected: u8, actual: u8 },
     InvalidBodyLength { expected: usize, actual: usize },
 }
@@ -209,6 +212,7 @@ impl fmt::Display for DecodeError {
                 write!(f, "invalid value for tag {tag}: {value}")
             }
             DecodeError::MissingTag(tag) => write!(f, "missing required FIX tag: {tag}"),
+            DecodeError::DuplicateTag(tag) => write!(f, "duplicate FIX header/framing tag: {tag}"),
             DecodeError::InvalidChecksum { expected, actual } => {
                 write!(f, "invalid checksum: expected {expected:03}, got {actual:03}")
             }
@@ -220,6 +224,35 @@ impl fmt::Display for DecodeError {
 }
 
 impl std::error::Error for DecodeError {}
+
+/// Errors returned when encoding a FIX message with unsafe or unrepresentable values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// A header or non-`DATA` field value contains the FIX SOH (`\x01`) delimiter.
+    ContainsDelimiter { tag: u32 },
+    /// A required framing/header field (`BeginString`, `MsgType`, `SenderCompID`, `TargetCompID`) is empty.
+    EmptyHeaderField { tag: u32 },
+    /// A timestamp year is outside the FIX-representable range `0000..=9999`.
+    InvalidTimestamp { tag: u32 },
+}
+
+impl fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            EncodeError::ContainsDelimiter { tag } => {
+                write!(f, "FIX tag {tag} value contains illegal SOH (0x01) delimiter")
+            }
+            EncodeError::EmptyHeaderField { tag } => {
+                write!(f, "required FIX header tag {tag} must not be empty")
+            }
+            EncodeError::InvalidTimestamp { tag } => {
+                write!(f, "FIX timestamp tag {tag} has year outside 0000..=9999")
+            }
+        }
+    }
+}
+
+impl std::error::Error for EncodeError {}
 
 impl Message {
     pub fn new(msg_type: impl Into<Cow<'static, str>>, auth: &Auth, msg_seq_num: u64) -> Self {
@@ -278,6 +311,11 @@ impl Message {
 
     pub fn add(&mut self, tag: u32, value: impl Into<FieldValue>) {
         self.push(Field::new(tag, value));
+    }
+
+    /// Appends a FIX `DATA` field whose value may contain embedded SOH (`\x01`) bytes.
+    pub fn add_data(&mut self, tag: u32, value: impl Into<FieldValue>) {
+        self.push(Field::new_data(tag, value));
     }
 
     pub fn set_send_time(&mut self, send_time: OffsetDateTime) {
@@ -353,16 +391,34 @@ impl Message {
             let (tag, val_start, val_end, next_pos) = scan_simple_field(raw, pos, scan_end)?;
             pos = next_pos;
             match tag {
-                SENDER_COMP_ID if sender_comp_id.is_none() => {
+                BEGIN_STRING | BODY_LENGTH | MSG_TYPE => {
+                    return Err(DecodeError::DuplicateTag(tag));
+                }
+                CHECK_SUM if fast_checksum_ok => {
+                    return Err(DecodeError::DuplicateTag(tag));
+                }
+                SENDER_COMP_ID => {
+                    if sender_comp_id.is_some() {
+                        return Err(DecodeError::DuplicateTag(tag));
+                    }
                     sender_comp_id = Some(&raw[val_start..val_end]);
                 }
-                TARGET_COMP_ID if target_comp_id.is_none() => {
+                TARGET_COMP_ID => {
+                    if target_comp_id.is_some() {
+                        return Err(DecodeError::DuplicateTag(tag));
+                    }
                     target_comp_id = Some(&raw[val_start..val_end]);
                 }
-                MSG_SEQ_NUM if msg_seq_num.is_none() && seq_num_slice.is_none() => {
+                MSG_SEQ_NUM => {
+                    if msg_seq_num.is_some() || seq_num_slice.is_some() {
+                        return Err(DecodeError::DuplicateTag(tag));
+                    }
                     seq_num_slice = Some(&raw[val_start..val_end]);
                 }
-                SENDING_TIME if sending_time_slice.is_none() => {
+                SENDING_TIME => {
+                    if sending_time_slice.is_some() {
+                        return Err(DecodeError::DuplicateTag(tag));
+                    }
                     sending_time_slice = Some(&raw[val_start..val_end]);
                 }
                 _ => {
@@ -379,7 +435,7 @@ impl Message {
             }
             return Err(DecodeError::InvalidValue {
                 tag: CHECK_SUM,
-                value: raw[last.start as usize..last.end as usize].to_string(),
+                value: raw[last.start()..last.end()].to_string(),
             });
         }
 
@@ -451,7 +507,7 @@ impl Message {
             .split_once(SEPARATOR)
             .ok_or_else(|| DecodeError::MalformedField(raw.to_string()))?;
         let (tag, value) = Self::parse_tag(field)?;
-        if tag.is_empty() || tag.starts_with('+') {
+        if tag.is_empty() || tag.starts_with('+') || tag.starts_with('0') {
             return Err(DecodeError::InvalidTag(tag.to_string()));
         }
         let tag_num: u32 = tag
@@ -484,23 +540,62 @@ impl Message {
     /// let wire_msg = msg.encode();
     /// ```
     pub fn encode(&self) -> String {
+        self.try_encode()
+            .expect("invalid FIX field value during encoding")
+    }
+
+    /// Fallibly encodes the FIX message into a `String`, rejecting SOH (`\x01`) in headers or non-`DATA` fields.
+    pub fn try_encode(&self) -> Result<String, EncodeError> {
         let mut buf = Vec::new();
-        self.encode_into_bytes(&mut buf);
-        String::from_utf8(buf).expect("encoded FIX message is valid UTF-8")
+        self.try_encode_into_bytes(&mut buf)?;
+        Ok(String::from_utf8(buf).expect("encoded FIX message is valid UTF-8"))
     }
 
     /// Encodes the FIX message into `out`, clearing any previous contents and reusing capacity.
     pub fn encode_into(&self, out: &mut String) {
+        self.try_encode_into(out)
+            .expect("invalid FIX field value during encoding");
+    }
+
+    /// Fallibly encodes the FIX message into `out`, clearing any previous contents and reusing capacity.
+    pub fn try_encode_into(&self, out: &mut String) -> Result<(), EncodeError> {
         let mut bytes = std::mem::take(out).into_bytes();
-        self.encode_into_bytes(&mut bytes);
+        let res = self.try_encode_into_bytes(&mut bytes);
+        if res.is_err() {
+            bytes.clear();
+        }
         *out = String::from_utf8(bytes).expect("encoded FIX message is valid UTF-8");
+        res
     }
 
     /// Encodes the FIX message into `out` as raw wire bytes, clearing any previous contents
     /// and reusing capacity for zero-allocation encoding in hot loops.
     pub fn encode_into_bytes(&self, out: &mut Vec<u8>) {
+        self.try_encode_into_bytes(out)
+            .expect("invalid FIX field value during encoding");
+    }
+
+    /// Fallibly encodes the FIX message into `out` as raw wire bytes, rejecting SOH (`\x01`)
+    /// in header or non-`DATA` fields and invalid timestamp years.
+    pub fn try_encode_into_bytes(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.clear();
         let ver = self.version.as_str().as_bytes();
+        if ver.is_empty() {
+            return Err(EncodeError::EmptyHeaderField { tag: BEGIN_STRING });
+        }
+        if ver.contains(&SOH) {
+            return Err(EncodeError::ContainsDelimiter { tag: BEGIN_STRING });
+        }
+        if self.msg_type.is_empty() {
+            return Err(EncodeError::EmptyHeaderField { tag: MSG_TYPE });
+        }
+        if self.auth.sender().is_empty() {
+            return Err(EncodeError::EmptyHeaderField { tag: SENDER_COMP_ID });
+        }
+        if self.auth.target().is_empty() {
+            return Err(EncodeError::EmptyHeaderField { tag: TARGET_COMP_ID });
+        }
+
         // Reserve enough prefix space for `8=<ver>\x019=<usize>\x01` (at most ver.len() + 26).
         let prefix_reserve = ver.len() + 26;
         let estimated_body =
@@ -508,19 +603,20 @@ impl Message {
         out.reserve(prefix_reserve + estimated_body + CHECKSUM_LEN);
         out.resize(prefix_reserve, 0);
 
-        push_tag_bytes(out, MSG_TYPE, self.msg_type.as_bytes());
-        push_tag_bytes(out, SENDER_COMP_ID, self.auth.sender().as_bytes());
-        push_tag_bytes(out, TARGET_COMP_ID, self.auth.target().as_bytes());
+        push_tag_bytes_checked(out, MSG_TYPE, self.msg_type.as_bytes())?;
+        push_tag_bytes_checked(out, SENDER_COMP_ID, self.auth.sender().as_bytes())?;
+        push_tag_bytes_checked(out, TARGET_COMP_ID, self.auth.target().as_bytes())?;
         push_tag_u64(out, MSG_SEQ_NUM, self.msg_seq_num);
         let send_time = self.send_time.unwrap_or_else(OffsetDateTime::now_utc);
-        push_tag_timestamp(out, SENDING_TIME, send_time);
+        push_tag_timestamp_checked(out, SENDING_TIME, send_time)?;
 
         for field in &self.body {
-            push_tag_field_value(out, field.tag, &field.value);
+            push_tag_field_value_checked(out, field.tag, &field.value, field.is_data)?;
         }
 
         let body_len = out.len() - prefix_reserve;
         Self::finalize_frame(out, ver, prefix_reserve, body_len);
+        Ok(())
     }
 
     #[inline]
@@ -631,10 +727,19 @@ impl fmt::Display for Message {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
     use crate::msg_types::{HEARTBEAT, LOGON};
     use time::PrimitiveDateTime;
+    use time::format_description::{self, BorrowedFormatItem};
 
     use super::*;
+
+    static FIX_TIME_MS_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
+        format_description::parse_borrowed::<2>(
+            "[year][month][day]-[hour]:[minute]:[second].[subsecond digits:3]",
+        )
+        .expect("valid FIX timestamp format")
+    });
 
     /// Helper to wrap a FIX body (starting at tag 35) with valid BeginString, BodyLength, and CheckSum.
     fn wrap_fix(body: &str) -> String {

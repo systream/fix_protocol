@@ -1,26 +1,18 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
-
-use time::PrimitiveDateTime;
-use time::format_description::{self, BorrowedFormatItem};
+use std::sync::Arc;
 
 use crate::dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, SpecError, TagSet};
 use crate::field::{Field, SEPARATOR};
+use crate::message_ref::{MAX_FRAME_LEN, parse_ascii_u64};
 use crate::msg_types::{HEARTBEAT, LOGON};
 use crate::tags::{
     BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
     TARGET_COMP_ID,
 };
-use crate::{Auth, CHECKSUM_LEN, DecodeError, FIX_TIME_MS_FMT, FIX_TIME_SEC_FMT, FixVersion, Message};
-
-static FIX_TIME_SUBSEC_FMT: LazyLock<Vec<BorrowedFormatItem<'static>>> = LazyLock::new(|| {
-    format_description::parse_borrowed::<2>(
-        "[year][month][day]-[hour]:[minute]:[second].[subsecond]",
-    )
-    .expect("valid FIX subsecond timestamp format")
-});
+use crate::wire::{is_valid_type_bytes, parse_utc_timestamp_direct, parse_utc_timestamp_relaxed};
+use crate::{Auth, CHECKSUM_LEN, DecodeError, FixVersion, Message};
 
 /// Logical section of a FIX message, ordered `Header < Body < Trailer`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -350,8 +342,18 @@ impl Validator {
         }
 
         let header_size = raw.len() - rest.len();
-        let frame = &rest[..msg_len + CHECKSUM_LEN];
         let total_len = header_size + msg_len + CHECKSUM_LEN;
+        if total_len > MAX_FRAME_LEN
+            || !rest.is_char_boundary(msg_len)
+            || !rest.is_char_boundary(msg_len + CHECKSUM_LEN)
+        {
+            return Err(DecodeError::InvalidValue {
+                tag: BODY_LENGTH,
+                value: msg_len_str.to_string(),
+            }
+            .into());
+        }
+        let frame = &rest[..msg_len + CHECKSUM_LEN];
 
         // Tag 35: MsgType (must be third)
         let (msg_type_tag, msg_type_str, frame_rest) = Message::parse_next(frame)?;
@@ -417,7 +419,17 @@ impl Validator {
                 TARGET_COMP_ID if target_comp_id.is_none() => target_comp_id = Some(value),
                 MSG_SEQ_NUM if msg_seq_num_str.is_none() => msg_seq_num_str = Some(value),
                 SENDING_TIME if sending_time_str.is_none() => sending_time_str = Some(value),
-                _ => body.push(Field::new(tag, value)),
+                _ => {
+                    let is_data = self
+                        .dictionary
+                        .field(tag)
+                        .is_some_and(|f| f.field_type() == FieldType::Data);
+                    if is_data {
+                        body.push(Field::new_data(tag, value));
+                    } else {
+                        body.push(Field::new(tag, value));
+                    }
+                }
             }
         }
 
@@ -454,14 +466,16 @@ impl Validator {
 
         let send_time = match sending_time_str {
             Some(ts) => {
-                let dt = PrimitiveDateTime::parse(ts, &FIX_TIME_MS_FMT)
-                    .or_else(|_| PrimitiveDateTime::parse(ts, &FIX_TIME_SEC_FMT))
-                    .or_else(|_| PrimitiveDateTime::parse(ts, &FIX_TIME_SUBSEC_FMT))
-                    .map_err(|_| DecodeError::InvalidValue {
-                        tag: SENDING_TIME,
-                        value: ts.to_string(),
-                    })?;
-                Some(dt.assume_utc())
+                let dt = if self.config.validate_field_types {
+                    parse_utc_timestamp_direct(ts.as_bytes())
+                } else {
+                    parse_utc_timestamp_relaxed(ts)
+                }
+                .ok_or_else(|| DecodeError::InvalidValue {
+                    tag: SENDING_TIME,
+                    value: ts.to_string(),
+                })?;
+                Some(dt)
             }
             None => None,
         };
@@ -569,6 +583,9 @@ impl Validator {
                     });
                 }
                 self.validate_field_value(field_spec, value)?;
+                if let Some(data_tag) = field_spec.associated_data_tag() {
+                    validate_length_data_pair(tag, value, data_tag, fields.get(cursor))?;
+                }
                 continue;
             };
 
@@ -593,6 +610,10 @@ impl Validator {
             }
 
             self.validate_field_value(field_spec, value)?;
+
+            if let Some(data_tag) = field_spec.associated_data_tag() {
+                validate_length_data_pair(tag, value, data_tag, fields.get(cursor))?;
+            }
 
             let group_spec = match section {
                 Section::Header => header.find_group(tag),
@@ -659,6 +680,9 @@ impl Validator {
                 entry_seen.insert(tag);
                 if let Some(spec) = self.dictionary.field(tag) {
                     self.validate_field_value(spec, value)?;
+                    if let Some(data_tag) = spec.associated_data_tag() {
+                        validate_length_data_pair(tag, value, data_tag, fields.get(*cursor))?;
+                    }
                 }
                 if let Some(nested) = group.find_nested_group(tag) {
                     let nested_count = parse_group_count(tag, value)?;
@@ -677,6 +701,9 @@ impl Validator {
                 }
                 if let Some(spec) = self.dictionary.field(tag) {
                     self.validate_field_value(spec, value)?;
+                    if let Some(data_tag) = spec.associated_data_tag() {
+                        validate_length_data_pair(tag, value, data_tag, fields.get(*cursor))?;
+                    }
                 }
                 if let Some(nested) = group.find_nested_group(tag) {
                     let nested_count = parse_group_count(tag, value)?;
@@ -714,7 +741,7 @@ impl Validator {
             return Err(ValidationError::EmptyValue { tag: spec.tag() });
         }
 
-        if self.config.validate_field_types && !is_valid_type(field_type, value) {
+        if self.config.validate_field_types && !is_valid_type_bytes(field_type, value.as_bytes()) {
             return Err(ValidationError::InvalidFieldType {
                 tag: spec.tag(),
                 expected: field_type,
@@ -756,19 +783,46 @@ fn check_group_required(group: &GroupSpec, entry_seen: &TagSet) -> Result<(), Va
     Ok(())
 }
 
+fn validate_length_data_pair(
+    len_tag: u32,
+    len_value: &str,
+    expected_data_tag: u32,
+    next_field: Option<&(u32, &str)>,
+) -> Result<(), ValidationError> {
+    let expected_len = parse_ascii_u64(len_value.as_bytes())
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| ValidationError::InvalidFieldType {
+            tag: len_tag,
+            expected: FieldType::Length,
+            value: len_value.to_string(),
+        })?;
+    let Some(&(next_tag, next_val)) = next_field else {
+        return Err(ValidationError::MissingRequiredTag {
+            tag: expected_data_tag,
+            context: format!("DATA pair for tag {len_tag}"),
+        });
+    };
+    if next_tag != expected_data_tag {
+        return Err(ValidationError::MissingRequiredTag {
+            tag: expected_data_tag,
+            context: format!("DATA pair for tag {len_tag}"),
+        });
+    }
+    if next_val.len() != expected_len {
+        return Err(DecodeError::MalformedField(format!("{next_tag}={next_val}")).into());
+    }
+    Ok(())
+}
+
 fn parse_group_count(tag: u32, value: &str) -> Result<usize, ValidationError> {
-    if !is_positive_int(value) {
-        return Err(ValidationError::InvalidFieldType {
+    parse_ascii_u64(value.as_bytes())
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0)
+        .ok_or_else(|| ValidationError::InvalidFieldType {
             tag,
             expected: FieldType::NumInGroup,
             value: value.to_string(),
-        });
-    }
-    value.parse::<usize>().map_err(|_| ValidationError::InvalidFieldType {
-        tag,
-        expected: FieldType::NumInGroup,
-        value: value.to_string(),
-    })
+        })
 }
 
 /// Attempt to parse an exact-length `DATA` field when preceded by its paired `LENGTH` field.
@@ -778,10 +832,17 @@ fn try_parse_data_field<'a>(
     expected_data_tag: u32,
     data_len: usize,
 ) -> Result<Option<(u32, &'a str, &'a str)>, DecodeError> {
-    let Some((tag_str, after_eq)) = raw.split_once('=') else {
-        return Err(DecodeError::MalformedField(raw.to_string()));
+    let eq_pos = match raw
+        .as_bytes()
+        .iter()
+        .position(|&b| b == b'=' || b == SEPARATOR as u8)
+    {
+        Some(pos) if raw.as_bytes()[pos] == b'=' => pos,
+        _ => return Ok(None),
     };
-    if tag_str.is_empty() || tag_str.starts_with('+') {
+    let tag_str = &raw[..eq_pos];
+    let after_eq = &raw[eq_pos + 1..];
+    if tag_str.is_empty() || tag_str.starts_with('+') || tag_str.starts_with('0') {
         return Err(DecodeError::InvalidTag(tag_str.to_string()));
     }
     let tag: u32 = tag_str
@@ -801,185 +862,4 @@ fn try_parse_data_field<'a>(
     let value = &after_eq[..data_len];
     let rest = &after_eq[data_len + 1..];
     Ok(Some((tag, value, rest)))
-}
-
-// --- Zero-allocation FIX datatype validators ---
-
-fn is_valid_type(field_type: FieldType, value: &str) -> bool {
-    match field_type {
-        FieldType::Int => is_signed_int(value),
-        FieldType::Length => is_non_negative_int(value),
-        FieldType::NumInGroup | FieldType::SeqNum => is_positive_int(value),
-        FieldType::TagNum => is_positive_int(value) && !value.starts_with('0'),
-        FieldType::DayOfMonth => {
-            is_non_negative_int(value)
-                && value
-                    .parse::<u8>()
-                    .is_ok_and(|d| (1..=31).contains(&d))
-        }
-        FieldType::Float
-        | FieldType::Qty
-        | FieldType::Price
-        | FieldType::PriceOffset
-        | FieldType::Amt
-        | FieldType::Percentage => is_fix_float(value),
-        FieldType::Char => {
-            let bytes = value.as_bytes();
-            bytes.len() == 1 && (0x21..=0x7E).contains(&bytes[0])
-        }
-        FieldType::Boolean => value == "Y" || value == "N",
-        FieldType::String | FieldType::Data => true,
-        FieldType::MultipleValueString => {
-            !value.is_empty() && !value.split(' ').any(|tok| tok.is_empty())
-        }
-        FieldType::Country => {
-            let b = value.as_bytes();
-            b.len() == 2 && b.iter().all(|c| c.is_ascii_uppercase())
-        }
-        FieldType::Currency => {
-            let b = value.as_bytes();
-            b.len() == 3 && b.iter().all(|c| c.is_ascii_uppercase())
-        }
-        FieldType::Exchange => {
-            let b = value.as_bytes();
-            b.len() == 4 && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        }
-        FieldType::UtcDateOnly | FieldType::LocalMktDate => is_valid_date_yyyymmdd(value.as_bytes()),
-        FieldType::UtcTimeOnly => is_valid_time_only(value.as_bytes()),
-        FieldType::UtcTimestamp => is_valid_utc_timestamp(value.as_bytes()),
-        FieldType::MonthYear => is_valid_month_year(value.as_bytes()),
-    }
-}
-
-#[inline]
-fn is_signed_int(s: &str) -> bool {
-    let digits = s.strip_prefix('-').unwrap_or(s);
-    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[inline]
-fn is_non_negative_int(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-#[inline]
-fn is_positive_int(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && s.bytes().any(|b| b != b'0')
-}
-
-fn is_fix_float(s: &str) -> bool {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    if body.is_empty() {
-        return false;
-    }
-    let mut saw_dot = false;
-    let mut saw_digit = false;
-    for b in body.bytes() {
-        match b {
-            b'0'..=b'9' => saw_digit = true,
-            b'.' if !saw_dot => saw_dot = true,
-            _ => return false,
-        }
-    }
-    saw_digit
-}
-
-fn parse_digits_u32(bytes: &[u8]) -> Option<u32> {
-    let mut acc: u32 = 0;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        acc = acc * 10 + (b - b'0') as u32;
-    }
-    Some(acc)
-}
-
-fn is_valid_date_yyyymmdd(b: &[u8]) -> bool {
-    if b.len() != 8 {
-        return false;
-    }
-    let Some(year) = parse_digits_u32(&b[0..4]) else {
-        return false;
-    };
-    let Some(month) = parse_digits_u32(&b[4..6]) else {
-        return false;
-    };
-    let Some(day) = parse_digits_u32(&b[6..8]) else {
-        return false;
-    };
-    if !(1..=12).contains(&month) {
-        return false;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return false,
-    };
-    (1..=max_day).contains(&day)
-}
-
-fn is_valid_time_only(b: &[u8]) -> bool {
-    if b.len() < 8 {
-        return false;
-    }
-    if b[2] != b':' || b[5] != b':' {
-        return false;
-    }
-    let Some(hour) = parse_digits_u32(&b[0..2]) else {
-        return false;
-    };
-    let Some(min) = parse_digits_u32(&b[3..5]) else {
-        return false;
-    };
-    let Some(sec) = parse_digits_u32(&b[6..8]) else {
-        return false;
-    };
-    if hour > 23 || min > 59 || sec > 60 {
-        return false;
-    }
-    if b.len() == 8 {
-        return true;
-    }
-    // Optional fractional seconds: .sss (or 6/9 digits)
-    if b[8] != b'.' {
-        return false;
-    }
-    let frac = &b[9..];
-    matches!(frac.len(), 3 | 6 | 9) && frac.iter().all(|c| c.is_ascii_digit())
-}
-
-fn is_valid_utc_timestamp(b: &[u8]) -> bool {
-    if b.len() < 17 || b[8] != b'-' {
-        return false;
-    }
-    is_valid_date_yyyymmdd(&b[0..8]) && is_valid_time_only(&b[9..])
-}
-
-fn is_valid_month_year(b: &[u8]) -> bool {
-    match b.len() {
-        6 => {
-            parse_digits_u32(&b[0..4]).is_some()
-                && parse_digits_u32(&b[4..6]).is_some_and(|m| (1..=12).contains(&m))
-        }
-        8 => {
-            if b[6] == b'w' {
-                parse_digits_u32(&b[0..4]).is_some()
-                    && parse_digits_u32(&b[4..6]).is_some_and(|m| (1..=12).contains(&m))
-                    && (b'1'..=b'5').contains(&b[7])
-            } else {
-                is_valid_date_yyyymmdd(b)
-            }
-        }
-        _ => false,
-    }
 }

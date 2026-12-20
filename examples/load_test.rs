@@ -42,7 +42,7 @@ fn gen_message_fields(msg: &mut Message, rng: &mut rand::prelude::ThreadRng) {
 }
 
 fn add_rand_msg(msg: &mut Message, rng: &mut rand::prelude::ThreadRng) {
-    let field: u32 = rng.random_range(1..=1000);
+    let field: u32 = rng.random_range(5000..=6000);
     let s: String = Alphanumeric.sample_string(rng, 12);
 
     msg.push(Field::new(field, s));

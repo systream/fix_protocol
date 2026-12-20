@@ -1,10 +1,12 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use time::{OffsetDateTime, UtcOffset};
+use time::OffsetDateTime;
 
-use crate::FIX_TIME_MS_FMT;
-use crate::wire::{format_fix_timestamp_21, format_i64_buf, format_u64_buf, push_u32};
+use crate::wire::{
+    SOH, format_fix_timestamp_21, format_i64_buf, format_u64_buf, is_fix_float,
+    is_valid_utc_timestamp, push_u32,
+};
 
 // ASCII Start of Header (SOH, 0x01) — the standard FIX wire delimiter.
 pub(crate) const SEPARATOR: char = '\x01';
@@ -206,10 +208,18 @@ impl fmt::Display for SmallText {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct Field {
     pub(crate) tag: u32,
+    pub(crate) is_data: bool,
     pub(crate) value: FieldValue,
+}
+
+impl PartialEq for Field {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.tag == other.tag && self.value == other.value
+    }
 }
 
 impl Field {
@@ -217,6 +227,17 @@ impl Field {
     pub fn new(tag: u32, value: impl Into<FieldValue>) -> Self {
         Self {
             tag,
+            is_data: false,
+            value: value.into(),
+        }
+    }
+
+    /// Creates a FIX `DATA` field whose value is allowed to contain embedded SOH (`\x01`) bytes.
+    #[inline]
+    pub fn new_data(tag: u32, value: impl Into<FieldValue>) -> Self {
+        Self {
+            tag,
+            is_data: true,
             value: value.into(),
         }
     }
@@ -224,6 +245,11 @@ impl Field {
     #[inline]
     pub fn tag(&self) -> u32 {
         self.tag
+    }
+
+    #[inline]
+    pub fn is_data(&self) -> bool {
+        self.is_data
     }
 
     #[inline]
@@ -251,7 +277,12 @@ impl PartialEq for FieldValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Number(a), Self::Number(b)) => a == b,
-            (Self::Number(_), _) | (_, Self::Number(_)) => false,
+            (Self::Number(n), other) | (other, Self::Number(n)) => {
+                let mut buf = [0u8; 20];
+                other
+                    .as_str()
+                    .is_some_and(|s| s.as_bytes() == format_u64_buf(*n as u64, &mut buf))
+            }
             _ => self.as_str() == other.as_str(),
         }
     }
@@ -405,6 +436,16 @@ impl FieldValue {
     }
 
     #[inline]
+    pub(crate) fn contains_soh(&self) -> bool {
+        match self {
+            FieldValue::Text(s) => s.as_bytes().contains(&SOH),
+            FieldValue::Static(s) => s.as_bytes().contains(&SOH),
+            FieldValue::Inline(s) => s.as_bytes().contains(&SOH),
+            FieldValue::Number(_) => false,
+        }
+    }
+
+    #[inline]
     pub(crate) fn write_bytes(&self, out: &mut Vec<u8>) {
         match self {
             FieldValue::Text(s) => out.extend_from_slice(s.as_bytes()),
@@ -489,6 +530,32 @@ impl From<FixStr> for FieldValue {
 pub struct FixFloat(SmallText);
 
 impl FixFloat {
+    /// Fallibly constructs a [`FixFloat`] from an `f64`, rejecting `NaN` and infinities.
+    #[inline]
+    pub fn try_from_f64(v: f64) -> Option<Self> {
+        if !v.is_finite() {
+            return None;
+        }
+        let normalized = if v == 0.0 { 0.0 } else { v };
+        Some(Self(SmallText::from_display(normalized)))
+    }
+
+    /// Fallibly constructs a [`FixFloat`] from an `f32`, rejecting `NaN` and infinities.
+    #[inline]
+    pub fn try_from_f32(v: f32) -> Option<Self> {
+        if !v.is_finite() {
+            return None;
+        }
+        let normalized = if v == 0.0 { 0.0 } else { v };
+        Some(Self(SmallText::from_display(normalized)))
+    }
+
+    /// Fallibly constructs a [`FixFloat`] from a decimal string, validating FIX float syntax.
+    #[inline]
+    pub fn try_from_str(s: &str) -> Option<Self> {
+        is_fix_float(s.as_bytes()).then(|| Self(SmallText::from_str(s)))
+    }
+
     #[inline]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -509,14 +576,14 @@ impl fmt::Display for FixFloat {
 impl From<f64> for FixFloat {
     #[inline]
     fn from(v: f64) -> Self {
-        Self(SmallText::from_display(v))
+        Self::try_from_f64(v).unwrap_or_else(|| panic!("FixFloat requires a finite number, got {v}"))
     }
 }
 
 impl From<f32> for FixFloat {
     #[inline]
     fn from(v: f32) -> Self {
-        Self(SmallText::from_display(v))
+        Self::try_from_f32(v).unwrap_or_else(|| panic!("FixFloat requires a finite number, got {v}"))
     }
 }
 
@@ -582,6 +649,18 @@ impl From<FixFloat> for FieldValue {
 pub struct FixTimestamp(SmallText);
 
 impl FixTimestamp {
+    /// Fallibly constructs a [`FixTimestamp`] from an [`OffsetDateTime`], requiring year `0000..=9999`.
+    #[inline]
+    pub fn try_from_datetime(dt: OffsetDateTime) -> Option<Self> {
+        format_fix_timestamp_21(dt).map(|buf| Self(SmallText::Inline(InlineStr::from_ascii_slice(&buf))))
+    }
+
+    /// Fallibly constructs a [`FixTimestamp`] from a string, validating FIX `UTCTIMESTAMP` syntax.
+    #[inline]
+    pub fn try_from_str(s: &str) -> Option<Self> {
+        is_valid_utc_timestamp(s.as_bytes()).then(|| Self(SmallText::from_str(s)))
+    }
+
     #[inline]
     pub fn as_str(&self) -> &str {
         self.0.as_str()
@@ -602,14 +681,8 @@ impl fmt::Display for FixTimestamp {
 impl From<OffsetDateTime> for FixTimestamp {
     #[inline]
     fn from(dt: OffsetDateTime) -> Self {
-        if let Some(buf) = format_fix_timestamp_21(dt) {
-            return Self(SmallText::Inline(InlineStr::from_ascii_slice(&buf)));
-        }
-        let formatted = dt
-            .to_offset(UtcOffset::UTC)
-            .format(&FIX_TIME_MS_FMT)
-            .expect("valid FIX timestamp format");
-        Self(SmallText::Owned(formatted))
+        Self::try_from_datetime(dt)
+            .expect("FIX UTCTIMESTAMP year must be in 0000..=9999")
     }
 }
 

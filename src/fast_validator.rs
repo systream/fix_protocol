@@ -7,8 +7,8 @@ use crate::tags::{MSG_SEQ_NUM, SENDER_COMP_ID, SENDING_TIME, TARGET_COMP_ID};
 use crate::validator::{Section, ValidationConfig, ValidationError};
 use crate::wire::{
     Scanner, is_valid_type_bytes, is_valid_utc_timestamp, parse_frame_header_with_hint,
-    scan_canonical_header, scan_msg_type, validate_checksum_slow, validate_fast_checksum,
-    with_scratch,
+    parse_utc_timestamp_relaxed, scan_canonical_header, scan_msg_type, validate_checksum_slow,
+    validate_fast_checksum, with_scratch,
 };
 use crate::{DecodeError, Message};
 
@@ -254,7 +254,11 @@ impl<S: StaticSpec> SpecFastValidator<S> {
         let mut scanner = Scanner::new(raw, body_pos, frame.body_end);
 
         // Fast path for canonical `49=... 56=... 34=... 52=...` header prefix.
-        let hdr = scan_canonical_header(&mut scanner, !self.config.validate_field_types);
+        let seq_requires_positive = self.config.validate_field_types
+            && S::FIELD_META
+                .get(MSG_SEQ_NUM as usize)
+                .is_some_and(|m| m.field_type == FieldType::SeqNum);
+        let hdr = scan_canonical_header(&mut scanner, !seq_requires_positive);
         seen.or_word0(hdr.seen_word0);
         let mut sender_comp_id = hdr.sender_comp_id;
         let mut target_comp_id = hdr.target_comp_id;
@@ -326,7 +330,7 @@ impl<S: StaticSpec> SpecFastValidator<S> {
 
             let val_bytes = &scanner.bytes[val_start..val_end];
             self.validate_value(tag, meta, val_bytes)?;
-            scratch.push(tag, val_start, val_end);
+            scratch.push_with_data_flag(tag, val_start, val_end, meta.field_type == FieldType::Data);
             if meta.is_special() {
                 let groups = match section {
                     Section::Body => msg_spec.groups,
@@ -396,14 +400,45 @@ impl<S: StaticSpec> SpecFastValidator<S> {
                 }
             }
             MSG_SEQ_NUM => {
-                let seq = parse_ascii_u64(val_bytes)
-                    .filter(|&s| !self.config.validate_field_types || s > 0)
-                    .ok_or_else(|| invalid_field_type(tag, FieldType::SeqNum, val_bytes))?;
+                let expected_type = S::FIELD_META
+                    .get(MSG_SEQ_NUM as usize)
+                    .map_or(FieldType::SeqNum, |m| m.field_type);
+                let requires_positive =
+                    self.config.validate_field_types && expected_type == FieldType::SeqNum;
+                let seq = match parse_ascii_u64(val_bytes) {
+                    Some(s) if !requires_positive || s > 0 => s,
+                    Some(_) => {
+                        return Err(invalid_field_type(tag, expected_type, val_bytes));
+                    }
+                    None => {
+                        return Err(if self.config.validate_field_types
+                            && !is_valid_type_bytes(expected_type, val_bytes)
+                        {
+                            invalid_field_type(tag, expected_type, val_bytes)
+                        } else {
+                            DecodeError::InvalidValue {
+                                tag,
+                                value: val_str.to_string(),
+                            }
+                            .into()
+                        });
+                    }
+                };
                 *msg_seq_num = Some(seq);
             }
             SENDING_TIME => {
-                if !is_valid_utc_timestamp(val_bytes) {
-                    return Err(invalid_field_type(tag, FieldType::UtcTimestamp, val_bytes));
+                if self.config.validate_field_types {
+                    if !is_valid_utc_timestamp(val_bytes) {
+                        return Err(invalid_field_type(tag, FieldType::UtcTimestamp, val_bytes));
+                    }
+                } else if !is_valid_utc_timestamp(val_bytes)
+                    && parse_utc_timestamp_relaxed(val_str).is_none()
+                {
+                    return Err(DecodeError::InvalidValue {
+                        tag,
+                        value: val_str.to_string(),
+                    }
+                    .into());
                 }
                 *sending_time_raw = Some(val_str);
             }
@@ -433,12 +468,10 @@ impl<S: StaticSpec> SpecFastValidator<S> {
         }
         let val_bytes = &scanner.bytes[val_start..val_end];
         self.validate_value(tag, meta, val_bytes)?;
-        if meta.has_data()
-            && let Some(len) = parse_ascii_u64(val_bytes)
-        {
-            scanner.set_pending_data(meta.aux as u32, len as usize);
+        if meta.has_data() {
+            prepare_and_verify_data_pair(scanner, tag, meta.aux as u32, val_bytes)?;
         }
-        scratch.push(tag, val_start, val_end);
+        scratch.push_with_data_flag(tag, val_start, val_end, meta.field_type == FieldType::Data);
         Ok(())
     }
 
@@ -452,18 +485,16 @@ impl<S: StaticSpec> SpecFastValidator<S> {
         groups: &'static [StaticGroupSpec],
         scratch: &mut DecodeScratch,
     ) -> Result<(), ValidationError> {
-        if meta.has_data()
-            && let Some(len) = parse_ascii_u64(val_bytes)
-        {
-            scanner.set_pending_data(meta.aux as u32, len as usize);
+        if meta.has_data() {
+            prepare_and_verify_data_pair(scanner, tag, meta.aux as u32, val_bytes)?;
         }
         if meta.is_group_count()
             && let Some(group_spec) = groups.iter().find(|g| g.num_in_group_tag == tag)
         {
             let expected = parse_ascii_u64(val_bytes)
+                .and_then(|n| usize::try_from(n).ok())
                 .filter(|&n| n > 0)
-                .ok_or_else(|| invalid_field_type(tag, FieldType::NumInGroup, val_bytes))?
-                as usize;
+                .ok_or_else(|| invalid_field_type(tag, FieldType::NumInGroup, val_bytes))?;
             self.validate_group_stream(scanner, group_spec, expected, scratch)?;
         }
         Ok(())
@@ -516,7 +547,7 @@ impl<S: StaticSpec> SpecFastValidator<S> {
             let meta = S::FIELD_META[tag as usize];
             let val_bytes = &scanner.bytes[val_start..val_end];
             self.validate_value(tag, meta, val_bytes)?;
-            scratch.push(tag, val_start, val_end);
+            scratch.push_with_data_flag(tag, val_start, val_end, meta.field_type == FieldType::Data);
             if meta.is_special() {
                 self.handle_special_field(
                     scanner,
@@ -647,6 +678,35 @@ fn check_required_slice<B: TagBitset>(
 
 #[cold]
 #[inline(never)]
+fn prepare_and_verify_data_pair(
+    scanner: &mut Scanner<'_>,
+    len_tag: u32,
+    data_tag: u32,
+    val_bytes: &[u8],
+) -> Result<(), ValidationError> {
+    let len = parse_ascii_u64(val_bytes)
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| invalid_field_type(len_tag, FieldType::Length, val_bytes))?;
+    scanner.set_pending_data(data_tag, len);
+    if scanner.is_empty() {
+        return Err(ValidationError::MissingRequiredTag {
+            tag: data_tag,
+            context: format!("DATA pair for tag {len_tag}"),
+        });
+    }
+    let mut peek = *scanner;
+    let (next_tag, _, _) = peek.next_field()?;
+    if next_tag != data_tag {
+        return Err(ValidationError::MissingRequiredTag {
+            tag: data_tag,
+            context: format!("DATA pair for tag {len_tag}"),
+        });
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
 fn invalid_field_type(tag: u32, expected: FieldType, val: &[u8]) -> ValidationError {
     ValidationError::InvalidFieldType {
         tag,
@@ -698,16 +758,26 @@ fn matches_multi_enum<S: StaticSpec>(tag: u32, meta: StaticFieldMeta, val: &[u8]
 #[inline(always)]
 fn parse_small_u8_canonical(b: &[u8]) -> Option<u8> {
     match b {
-        [c0] => Some(c0.wrapping_sub(b'0')).filter(|&d| d <= 9),
+        [c0] => {
+            let d0 = c0.wrapping_sub(b'0');
+            (d0 <= 9).then_some(d0)
+        }
         [c0, c1] => {
             let (d0, d1) = (c0.wrapping_sub(b'0'), c1.wrapping_sub(b'0'));
-            ((1..=9).contains(&d0) && d1 <= 9).then_some(d0 * 10 + d1)
+            if (1..=9).contains(&d0) && d1 <= 9 {
+                Some(d0 * 10 + d1)
+            } else {
+                None
+            }
         }
         [b'1', c1, c2] => {
             let (d1, d2) = (c1.wrapping_sub(b'0'), c2.wrapping_sub(b'0'));
-            (d1 <= 2 && d2 <= 9)
-                .then_some(100 + d1 * 10 + d2)
-                .filter(|&n| n < 128)
+            if d1 <= 2 && d2 <= 9 {
+                let n = 100 + d1 * 10 + d2;
+                (n < 128).then_some(n)
+            } else {
+                None
+            }
         }
         _ => None,
     }
