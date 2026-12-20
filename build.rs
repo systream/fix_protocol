@@ -1,12 +1,12 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use roxmltree::{Document, Node};
 
-const SPEC_PATH: &str = "specs/FIX44.xml";
+const SPECS_DIR: &str = "specs";
 
 #[derive(Debug, Clone)]
 struct FieldDef {
@@ -65,20 +65,115 @@ struct MessageGen {
     items: Vec<StructItem>,
 }
 
+struct GeneratedSpec {
+    mod_name: String,
+    file_name: String,
+    spec_path: String,
+    display_version: String,
+    msg_types: Vec<String>,
+}
+
 fn main() {
-    println!("cargo:rerun-if-changed={SPEC_PATH}");
+    println!("cargo:rerun-if-changed={SPECS_DIR}");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let xml = fs::read_to_string(SPEC_PATH)
-        .unwrap_or_else(|e| panic!("failed to read {SPEC_PATH}: {e}"));
+    let spec_files = discover_spec_files(Path::new(SPECS_DIR));
+    if spec_files.is_empty() {
+        panic!("no .xml specification files found in `{SPECS_DIR}/`");
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let mut generated_specs: Vec<GeneratedSpec> = Vec::with_capacity(spec_files.len());
+    let mut seen_mod_names: HashMap<String, String> = HashMap::new();
+
+    for spec_path in spec_files {
+        let display_path = spec_path.to_string_lossy().replace('\\', "/");
+        println!("cargo:rerun-if-changed={display_path}");
+
+        let stem = spec_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_else(|| panic!("invalid UTF-8 spec filename: {}", spec_path.display()));
+        let mod_name = file_stem_to_mod_name(stem);
+        if let Some(prev) = seen_mod_names.insert(mod_name.clone(), display_path.clone()) {
+            panic!(
+                "duplicate module name `{mod_name}` derived from `{prev}` and `{display_path}`"
+            );
+        }
+
+        let spec = generate_spec(&spec_path, &display_path, &mod_name, &out_dir);
+        generated_specs.push(spec);
+    }
+
+    emit_specs_index(&out_dir, &generated_specs);
+}
+
+fn discover_spec_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read specs directory `{}`: {e}", dir.display()));
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("failed to read dir entry: {e}"));
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files
+}
+
+fn file_stem_to_mod_name(stem: &str) -> String {
+    let mut out = String::with_capacity(stem.len());
+    let mut prev_underscore = false;
+    for c in stem.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_underscore = false;
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        panic!("could not derive a valid Rust module name from spec filename stem `{stem}`");
+    }
+    if out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
+}
+
+fn generate_spec(
+    spec_path: &Path,
+    display_path: &str,
+    mod_name: &str,
+    out_dir: &Path,
+) -> GeneratedSpec {
+    let xml = fs::read_to_string(spec_path)
+        .unwrap_or_else(|e| panic!("failed to read {display_path}: {e}"));
     let doc = Document::parse(&xml)
-        .unwrap_or_else(|e| panic!("failed to parse {SPEC_PATH}: {e}"));
+        .unwrap_or_else(|e| panic!("failed to parse {display_path}: {e}"));
     let root = doc.root_element();
 
-    let fields_node = find_child(root, "fields");
-    let header_node = find_child(root, "header");
-    let trailer_node = find_child(root, "trailer");
-    let messages_node = find_child(root, "messages");
+    let fix_type = root.attribute("type").unwrap_or("FIX");
+    let major = root.attribute("major").unwrap_or("4");
+    let minor = root.attribute("minor").unwrap_or("4");
+    let begin_string = format!("{fix_type}.{major}.{minor}");
+    let display_version = format!("{fix_type} {major}.{minor}");
+
+    let fields_node = find_child(root, "fields", display_path);
+    let header_node = find_child(root, "header", display_path);
+    let trailer_node = find_child(root, "trailer", display_path);
+    let messages_node = find_child(root, "messages", display_path);
     let components_node = root
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == "components");
@@ -106,10 +201,7 @@ fn main() {
         for v in child.children().filter(|n| n.is_element()) {
             if v.tag_name().name() == "value" {
                 let wire = v.attribute("enum").expect("enum attr").to_string();
-                let desc = v
-                    .attribute("description")
-                    .unwrap_or(&wire)
-                    .to_string();
+                let desc = v.attribute("description").unwrap_or(&wire).to_string();
                 values.push((wire, desc));
             }
         }
@@ -155,11 +247,17 @@ fn main() {
     //    with distinct schemas get owner-qualified names (`LegOrdGrpNoLegsEntry`).
     let mut group_name_counts: HashMap<String, usize> = HashMap::new();
     count_group_defs(header_node, &mut group_name_counts);
-    for m in messages_node.children().filter(|n| n.is_element() && n.tag_name().name() == "message") {
+    for m in messages_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "message")
+    {
         count_group_defs(m, &mut group_name_counts);
     }
     if let Some(comp_node) = components_node {
-        for c in comp_node.children().filter(|n| n.is_element() && n.tag_name().name() == "component") {
+        for c in comp_node
+            .children()
+            .filter(|n| n.is_element() && n.tag_name().name() == "component")
+        {
             count_group_defs(c, &mut group_name_counts);
         }
     }
@@ -184,7 +282,10 @@ fn main() {
     );
 
     let mut message_gens: Vec<MessageGen> = Vec::new();
-    for m in messages_node.children().filter(|n| n.is_element() && n.tag_name().name() == "message") {
+    for m in messages_node
+        .children()
+        .filter(|n| n.is_element() && n.tag_name().name() == "message")
+    {
         let name = m.attribute("name").expect("message name").to_string();
         let msg_type = m.attribute("msgtype").expect("msgtype").to_string();
         let items = expand_struct_items(
@@ -206,21 +307,45 @@ fn main() {
         });
     }
 
-    // 6. Generate Rust source file.
+    // 6. Generate Rust source file for this spec.
     let mut out = String::with_capacity(512 * 1024);
-    writeln!(out, "// @generated by build.rs from {SPEC_PATH}. Do not edit by hand.").unwrap();
+    writeln!(
+        out,
+        "// @generated by build.rs from {display_path}. Do not edit by hand."
+    )
+    .unwrap();
     writeln!(out).unwrap();
+    writeln!(
+        out,
+        "/// Wire `BeginString` (tag 8) for {display_version} generated from `{display_path}`."
+    )
+    .unwrap();
+    writeln!(out, "pub const BEGIN_STRING: &str = {begin_string:?};\n").unwrap();
+    writeln!(
+        out,
+        "pub use crate::builder::{{AddGroupEntry, Missing, Set, WithField}};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// High-performance, compile-time-backed {display_version} decoder and validator."
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub type FastValidator = crate::fast_validator::SpecFastValidator<static_spec::Spec>;\n"
+    )
+    .unwrap();
 
-    emit_tags_module(&mut out, &fields_ordered);
-    emit_msg_types_module(&mut out, &message_gens);
-    emit_typestate_prelude(&mut out);
-    emit_fields_module(&mut out, &fields_ordered);
-    emit_enums_module(&mut out, &fields_ordered);
-    emit_groups_module(&mut out, &group_gens);
-    emit_messages_module(&mut out, &message_gens);
+    emit_tags_module(&mut out, &fields_ordered, &display_version, display_path);
+    emit_msg_types_module(&mut out, &message_gens, &display_version, display_path);
+    emit_fields_module(&mut out, &fields_ordered, &display_version);
+    emit_enums_module(&mut out, &fields_ordered, &display_version, display_path);
+    emit_groups_module(&mut out, &group_gens, &display_version, display_path);
+    emit_messages_module(&mut out, &message_gens, &display_version, display_path);
     emit_static_spec_module(
         &mut out,
-        root,
+        &begin_string,
         header_node,
         trailer_node,
         messages_node,
@@ -234,16 +359,101 @@ fn main() {
     writeln!(out, "pub use groups::*;").unwrap();
     writeln!(out, "pub use messages::*;").unwrap();
 
-    let out_dir = env::var("OUT_DIR").expect("OUT_DIR");
-    let dest = Path::new(&out_dir).join("fix44_generated.rs");
+    let file_name = format!("{mod_name}_generated.rs");
+    let dest = out_dir.join(&file_name);
+    fs::write(&dest, out).unwrap_or_else(|e| panic!("failed to write {}: {e}", dest.display()));
+
+    let msg_types = message_gens.into_iter().map(|m| m.msg_type).collect();
+    GeneratedSpec {
+        mod_name: mod_name.to_string(),
+        file_name,
+        spec_path: display_path.to_string(),
+        display_version,
+        msg_types,
+    }
+}
+
+fn emit_specs_index(out_dir: &Path, specs: &[GeneratedSpec]) {
+    let mut out = String::with_capacity(4096);
+    writeln!(
+        out,
+        "// @generated by build.rs from `{SPECS_DIR}/*.xml`. Do not edit by hand.\n"
+    )
+    .unwrap();
+
+    for spec in specs {
+        writeln!(
+            out,
+            "/// Compile-time generated {} types, enums, repeating group entries, typestate message builders, and `FastValidator`.",
+            spec.display_version
+        )
+        .unwrap();
+        writeln!(out, "///").unwrap();
+        writeln!(
+            out,
+            "/// Generated automatically by `build.rs` from `{}`.",
+            spec.spec_path
+        )
+        .unwrap();
+        writeln!(out, "#[allow(clippy::all)]").unwrap();
+        writeln!(out, "pub mod {} {{", spec.mod_name).unwrap();
+        writeln!(
+            out,
+            "    include!(concat!(env!(\"OUT_DIR\"), \"/{}\"));",
+            spec.file_name
+        )
+        .unwrap();
+        writeln!(out, "}}\n").unwrap();
+    }
+
+    // Backwards-compatible crate-root `FastValidator` alias (defaults to `fix44` if present).
+    let default_spec = specs
+        .iter()
+        .find(|s| s.mod_name == "fix44")
+        .unwrap_or(&specs[0]);
+    writeln!(
+        out,
+        "/// Default compile-time-backed `FastValidator` (aliases `{}::FastValidator`).",
+        default_spec.mod_name
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "pub type FastValidator = {}::FastValidator;\n",
+        default_spec.mod_name
+    )
+    .unwrap();
+
+    // Shared O(1) interner across all known MsgTypes from every discovered spec.
+    let mut all_msg_types: BTreeSet<&str> = BTreeSet::new();
+    for spec in specs {
+        for mt in &spec.msg_types {
+            all_msg_types.insert(mt.as_str());
+        }
+    }
+    writeln!(out, "#[inline]").unwrap();
+    writeln!(
+        out,
+        "pub(crate) fn intern_known_msg_type(raw: &[u8]) -> Option<&'static str> {{"
+    )
+    .unwrap();
+    writeln!(out, "    match raw {{").unwrap();
+    for mt in all_msg_types {
+        writeln!(out, "        b{mt:?} => Some({mt:?}),").unwrap();
+    }
+    writeln!(out, "        _ => None,").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    let dest = out_dir.join("specs_generated.rs");
     fs::write(&dest, out).unwrap_or_else(|e| panic!("failed to write {}: {e}", dest.display()));
 }
 
-fn find_child<'a, 'input>(parent: Node<'a, 'input>, tag: &str) -> Node<'a, 'input> {
+fn find_child<'a, 'input>(parent: Node<'a, 'input>, tag: &str, spec_path: &str) -> Node<'a, 'input> {
     parent
         .children()
         .find(|n| n.is_element() && n.tag_name().name() == tag)
-        .unwrap_or_else(|| panic!("missing <{tag}> in {SPEC_PATH}"))
+        .unwrap_or_else(|| panic!("missing <{tag}> in {spec_path}"))
 }
 
 fn is_required(node: Node<'_, '_>) -> bool {
@@ -310,7 +520,10 @@ fn rust_type_for_field(f: &FieldDef) -> RustType {
         return RustType::Bool;
     }
     if !f.values.is_empty() {
-        if f.field_type == "MULTIPLEVALUESTRING" {
+        if matches!(
+            f.field_type.as_str(),
+            "MULTIPLEVALUESTRING" | "MULTIPLESTRINGVALUE" | "MULTIPLECHARVALUE"
+        ) {
             return RustType::MultiEnum(f.name.clone());
         }
         return RustType::Enum(f.name.clone());
@@ -339,7 +552,7 @@ fn expand_struct_items<'a>(
     group_gens: &mut Vec<GroupGen>,
     emitted_groups: &mut HashSet<String>,
 ) -> Vec<StructItem> {
-    let mut items = Vec::new();
+    let mut raw_items = Vec::new();
     expand_into(
         parent,
         owner_name,
@@ -351,8 +564,23 @@ fn expand_struct_items<'a>(
         visiting,
         group_gens,
         emitted_groups,
-        &mut items,
+        &mut raw_items,
     );
+
+    // Deduplicate items sharing the same field/group marker within one struct (some specs like
+    // FIX 5.0 repeat a field across expanded components inside a single group), preserving first
+    // XML slot order so `WithField` is never implemented twice for the same marker.
+    let mut items: Vec<StructItem> = Vec::with_capacity(raw_items.len());
+    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(raw_items.len());
+    for it in raw_items {
+        let key = item_marker_name(&it.kind).to_string();
+        if let Some(&idx) = seen_idx.get(&key) {
+            items[idx].required |= it.required;
+        } else {
+            seen_idx.insert(key, items.len());
+            items.push(it);
+        }
+    }
 
     // Wire up auto-length tag references for LENGTH + DATA pairs present in this struct.
     let mut data_to_len_tag: HashMap<String, u32> = HashMap::new();
@@ -470,8 +698,17 @@ fn expand_into<'a>(
     }
 }
 
-fn emit_tags_module(out: &mut String, fields: &[FieldDef]) {
-    writeln!(out, "/// All FIX 4.4 tag number constants generated from `{SPEC_PATH}`.").unwrap();
+fn emit_tags_module(
+    out: &mut String,
+    fields: &[FieldDef],
+    display_version: &str,
+    spec_path: &str,
+) {
+    writeln!(
+        out,
+        "/// All {display_version} tag number constants generated from `{spec_path}`."
+    )
+    .unwrap();
     writeln!(out, "pub mod tags {{").unwrap();
     for f in fields {
         let const_name = to_screaming_snake(&f.name);
@@ -480,8 +717,17 @@ fn emit_tags_module(out: &mut String, fields: &[FieldDef]) {
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_msg_types_module(out: &mut String, messages: &[MessageGen]) {
-    writeln!(out, "/// All FIX 4.4 `MsgType` (tag 35) constants generated from `{SPEC_PATH}`.").unwrap();
+fn emit_msg_types_module(
+    out: &mut String,
+    messages: &[MessageGen],
+    display_version: &str,
+    spec_path: &str,
+) {
+    writeln!(
+        out,
+        "/// All {display_version} `MsgType` (tag 35) constants generated from `{spec_path}`."
+    )
+    .unwrap();
     writeln!(out, "pub mod msg_types {{").unwrap();
     for m in messages {
         let const_name = to_screaming_snake(&m.struct_name);
@@ -495,48 +741,10 @@ fn emit_msg_types_module(out: &mut String, messages: &[MessageGen]) {
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_typestate_prelude(out: &mut String) {
+fn emit_fields_module(out: &mut String, fields: &[FieldDef], display_version: &str) {
     writeln!(
         out,
-        "/// Typestate marker indicating that required FIX field `F` has not been set yet."
-    )
-    .unwrap();
-    writeln!(out, "#[derive(Debug, Clone, Copy, Default)]").unwrap();
-    writeln!(out, "pub struct Missing<F>(core::marker::PhantomData<F>);\n").unwrap();
-
-    writeln!(
-        out,
-        "/// Typestate marker indicating that required FIX field `F` has been set."
-    )
-    .unwrap();
-    writeln!(out, "#[derive(Debug, Clone, Copy, Default)]").unwrap();
-    writeln!(out, "pub struct Set<F>(core::marker::PhantomData<F>);\n").unwrap();
-
-    writeln!(
-        out,
-        "/// Compile-time typed field setter powering `.with(TAG, value)` on FIX 4.4 builders."
-    )
-    .unwrap();
-    writeln!(out, "pub trait WithField<Tag, Val> {{").unwrap();
-    writeln!(out, "    type Output;").unwrap();
-    writeln!(out, "    fn with_field(self, tag: Tag, value: Val) -> Self::Output;").unwrap();
-    writeln!(out, "}}\n").unwrap();
-
-    writeln!(
-        out,
-        "/// Compile-time typed repeating-group appender powering `.add(GROUP_TAG, entry)` on FIX 4.4 builders."
-    )
-    .unwrap();
-    writeln!(out, "pub trait AddGroupEntry<Tag, Entry> {{").unwrap();
-    writeln!(out, "    type Output;").unwrap();
-    writeln!(out, "    fn add_entry(self, tag: Tag, entry: Entry) -> Self::Output;").unwrap();
-    writeln!(out, "}}\n").unwrap();
-}
-
-fn emit_fields_module(out: &mut String, fields: &[FieldDef]) {
-    writeln!(
-        out,
-        "/// Zero-sized FIX 4.4 field marker types used by typestate builders."
+        "/// Zero-sized {display_version} field marker types used by typestate builders."
     )
     .unwrap();
     writeln!(out, "pub mod markers {{").unwrap();
@@ -549,7 +757,7 @@ fn emit_fields_module(out: &mut String, fields: &[FieldDef]) {
 
     writeln!(
         out,
-        "/// Typed FIX 4.4 field tag constants for `.with(TAG, value)` and `.add(GROUP_TAG, entry)`."
+        "/// Typed {display_version} field tag constants for `.with(TAG, value)` and `.add(GROUP_TAG, entry)`."
     )
     .unwrap();
     writeln!(out, "pub mod fields {{").unwrap();
@@ -565,8 +773,56 @@ fn emit_fields_module(out: &mut String, fields: &[FieldDef]) {
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_enums_module(out: &mut String, fields: &[FieldDef]) {
-    writeln!(out, "/// Strongly-typed FIX 4.4 field enums generated from `{SPEC_PATH}`.").unwrap();
+fn build_unique_variants(values: &[(String, String)]) -> Vec<(String, &str)> {
+    let base: Vec<String> = values
+        .iter()
+        .map(|(_, desc)| to_pascal_variant(desc))
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for name in &base {
+        *counts.entry(name.as_str()).or_insert(0) += 1;
+    }
+
+    let mut used: HashSet<String> = HashSet::new();
+    let mut result = Vec::with_capacity(values.len());
+    for ((wire, _), base_name) in values.iter().zip(&base) {
+        let mut variant = if counts[base_name.as_str()] > 1 {
+            let suffix: String = wire
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if suffix.is_empty() {
+                format!("{base_name}Val")
+            } else {
+                format!("{base_name}{suffix}")
+            }
+        } else {
+            base_name.clone()
+        };
+
+        if !used.insert(variant.clone()) {
+            let mut n = 2usize;
+            while !used.insert(format!("{variant}_{n}")) {
+                n += 1;
+            }
+            variant = format!("{variant}_{n}");
+        }
+        result.push((variant, wire.as_str()));
+    }
+    result
+}
+
+fn emit_enums_module(
+    out: &mut String,
+    fields: &[FieldDef],
+    display_version: &str,
+    spec_path: &str,
+) {
+    writeln!(
+        out,
+        "/// Strongly-typed {display_version} field enums generated from `{spec_path}`."
+    )
+    .unwrap();
     writeln!(out, "pub mod enums {{").unwrap();
     writeln!(out, "    use std::fmt;\n").unwrap();
 
@@ -575,11 +831,12 @@ fn emit_enums_module(out: &mut String, fields: &[FieldDef]) {
             continue;
         }
         let enum_name = &f.name;
+        let variants = build_unique_variants(&f.values);
+
         writeln!(out, "    /// Enum values for FIX tag {} (`{}`).", f.tag, f.name).unwrap();
         writeln!(out, "    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]").unwrap();
         writeln!(out, "    pub enum {enum_name} {{").unwrap();
-        for (wire, desc) in &f.values {
-            let variant = to_pascal_variant(desc);
+        for (variant, wire) in &variants {
             writeln!(out, "        /// Wire value `{wire}`").unwrap();
             writeln!(out, "        {variant},").unwrap();
         }
@@ -588,8 +845,7 @@ fn emit_enums_module(out: &mut String, fields: &[FieldDef]) {
         writeln!(out, "    impl {enum_name} {{").unwrap();
         writeln!(out, "        pub fn as_str(self) -> &'static str {{").unwrap();
         writeln!(out, "            match self {{").unwrap();
-        for (wire, desc) in &f.values {
-            let variant = to_pascal_variant(desc);
+        for (variant, wire) in &variants {
             writeln!(out, "                Self::{variant} => {wire:?},").unwrap();
         }
         writeln!(out, "            }}").unwrap();
@@ -597,8 +853,7 @@ fn emit_enums_module(out: &mut String, fields: &[FieldDef]) {
 
         writeln!(out, "        pub fn from_fix(raw: &str) -> Option<Self> {{").unwrap();
         writeln!(out, "            match raw {{").unwrap();
-        for (wire, desc) in &f.values {
-            let variant = to_pascal_variant(desc);
+        for (variant, wire) in &variants {
             writeln!(out, "                {wire:?} => Some(Self::{variant}),").unwrap();
         }
         writeln!(out, "                _ => None,").unwrap();
@@ -620,20 +875,45 @@ fn emit_enums_module(out: &mut String, fields: &[FieldDef]) {
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_groups_module(out: &mut String, groups: &[GroupGen]) {
-    writeln!(out, "/// Typed repeating group entry builders generated from `{SPEC_PATH}`.").unwrap();
+fn emit_groups_module(
+    out: &mut String,
+    groups: &[GroupGen],
+    display_version: &str,
+    spec_path: &str,
+) {
+    writeln!(
+        out,
+        "/// Typed repeating group entry builders generated from `{spec_path}`."
+    )
+    .unwrap();
     writeln!(out, "pub mod groups {{").unwrap();
     for g in groups {
-        emit_builder_struct(out, &g.struct_name, None, &g.items, true);
+        emit_builder_struct(out, &g.struct_name, None, &g.items, true, display_version);
     }
     writeln!(out, "}}\n").unwrap();
 }
 
-fn emit_messages_module(out: &mut String, messages: &[MessageGen]) {
-    writeln!(out, "/// Typed FIX 4.4 message builders generated from `{SPEC_PATH}`.").unwrap();
+fn emit_messages_module(
+    out: &mut String,
+    messages: &[MessageGen],
+    display_version: &str,
+    spec_path: &str,
+) {
+    writeln!(
+        out,
+        "/// Typed {display_version} message builders generated from `{spec_path}`."
+    )
+    .unwrap();
     writeln!(out, "pub mod messages {{").unwrap();
     for m in messages {
-        emit_builder_struct(out, &m.struct_name, Some(&m.msg_type), &m.items, false);
+        emit_builder_struct(
+            out,
+            &m.struct_name,
+            Some(&m.msg_type),
+            &m.items,
+            false,
+            display_version,
+        );
     }
     writeln!(out, "}}\n").unwrap();
 }
@@ -644,6 +924,7 @@ fn emit_builder_struct(
     msg_type: Option<&str>,
     items: &[StructItem],
     in_groups_mod: bool,
+    display_version: &str,
 ) {
     let group_prefix = if in_groups_mod { "" } else { "super::groups::" };
     let required_markers: Vec<String> = items
@@ -660,7 +941,7 @@ fn emit_builder_struct(
     if let Some(mt) = msg_type {
         writeln!(
             out,
-            "    /// Typestate builder for FIX 4.4 `{struct_name}` (`MsgType = {mt:?}`)."
+            "    /// Typestate builder for {display_version} `{struct_name}` (`MsgType = {mt:?}`)."
         )
         .unwrap();
     } else {
@@ -718,7 +999,7 @@ fn emit_builder_struct(
             "    impl<{state_param_list}> {struct_name}<{state_param_list}> {{"
         )
         .unwrap();
-        emit_common_builder_methods(out);
+        emit_common_builder_methods(out, display_version);
         writeln!(out, "    }}\n").unwrap();
 
         // Finalization methods available ONLY when every required field is `Set<...>`.
@@ -746,7 +1027,7 @@ fn emit_builder_struct(
         )
         .unwrap();
         writeln!(out, "        }}\n").unwrap();
-        emit_common_builder_methods(out);
+        emit_common_builder_methods(out, display_version);
         emit_finalizer_methods(out, msg_type.is_some());
         writeln!(out, "    }}\n").unwrap();
     }
@@ -874,10 +1155,10 @@ fn emit_builder_struct(
     writeln!(out).unwrap();
 }
 
-fn emit_common_builder_methods(out: &mut String) {
+fn emit_common_builder_methods(out: &mut String, display_version: &str) {
     writeln!(
         out,
-        "        /// Set a typed FIX 4.4 field or repeating group (e.g. `.with(HEART_BT_INT, 30)`)."
+        "        /// Set a typed {display_version} field or repeating group (e.g. `.with(HEART_BT_INT, 30)`)."
     )
     .unwrap();
     writeln!(out, "        #[inline]").unwrap();
@@ -894,7 +1175,7 @@ fn emit_common_builder_methods(out: &mut String) {
 
     writeln!(
         out,
-        "        /// Append a single entry to a FIX 4.4 repeating group (e.g. `.add(NO_PARTY_IDS, entry)`)."
+        "        /// Append a single entry to a {display_version} repeating group (e.g. `.add(NO_PARTY_IDS, entry)`)."
     )
     .unwrap();
     writeln!(out, "        #[inline]").unwrap();
@@ -952,7 +1233,7 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
         .unwrap();
         writeln!(
             out,
-            "            self.data.to_message(Self::MSG_TYPE, auth, msg_seq_num)"
+            "            self.data.to_message(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num)"
         )
         .unwrap();
         writeln!(out, "        }}\n").unwrap();
@@ -964,7 +1245,7 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
         .unwrap();
         writeln!(
             out,
-            "            self.data.into_message(Self::MSG_TYPE, auth, msg_seq_num)"
+            "            self.data.into_message(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num)"
         )
         .unwrap();
         writeln!(out, "        }}\n").unwrap();
@@ -981,7 +1262,7 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
         .unwrap();
         writeln!(
             out,
-            "            self.data.encode_into_bytes(Self::MSG_TYPE, auth, msg_seq_num, out);"
+            "            self.data.encode_into_bytes(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num, out);"
         )
         .unwrap();
         writeln!(out, "        }}\n").unwrap();
@@ -998,7 +1279,7 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
         .unwrap();
         writeln!(
             out,
-            "            self.data.encode_into(Self::MSG_TYPE, auth, msg_seq_num, out);"
+            "            self.data.encode_into(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num, out);"
         )
         .unwrap();
         writeln!(out, "        }}\n").unwrap();
@@ -1015,7 +1296,7 @@ fn emit_finalizer_methods(out: &mut String, is_message: bool) {
         .unwrap();
         writeln!(
             out,
-            "            self.data.encode(Self::MSG_TYPE, auth, msg_seq_num)"
+            "            self.data.encode(super::BEGIN_STRING, Self::MSG_TYPE, auth, msg_seq_num)"
         )
         .unwrap();
         writeln!(out, "        }}").unwrap();
@@ -1170,7 +1451,7 @@ fn to_pascal_variant(desc: &str) -> String {
     out
 }
 
-// --- Static FIX 4.4 Validator Table Generation ---
+// --- Static Validator Table Generation ---
 
 struct StaticGroupIr {
     num_in_group_tag: u32,
@@ -1190,7 +1471,7 @@ struct StaticSectionIr {
 #[allow(clippy::too_many_arguments)]
 fn emit_static_spec_module(
     out: &mut String,
-    root: Node<'_, '_>,
+    begin_string: &str,
     header_node: Node<'_, '_>,
     trailer_node: Node<'_, '_>,
     messages_node: Node<'_, '_>,
@@ -1198,11 +1479,6 @@ fn emit_static_spec_module(
     fields: &[FieldDef],
     comp_nodes: &HashMap<&str, Node<'_, '_>>,
 ) {
-    let fix_type = root.attribute("type").unwrap_or("FIX");
-    let major = root.attribute("major").unwrap_or("4");
-    let minor = root.attribute("minor").unwrap_or("4");
-    let begin_string = format!("{fix_type}.{major}.{minor}");
-
     let max_tag = fields.iter().map(|f| f.tag as usize).max().unwrap_or(0);
     let bitset_words = (max_tag / 64) + 1;
 
@@ -1244,46 +1520,73 @@ fn emit_static_spec_module(
     let begin_prefix = format!("8={begin_string}\x01");
 
     writeln!(out, "/// Compile-time static validation tables for `FastValidator`.").unwrap();
-    writeln!(out, "pub(crate) mod static_spec {{").unwrap();
+    writeln!(out, "#[doc(hidden)]").unwrap();
+    writeln!(out, "pub mod static_spec {{").unwrap();
     writeln!(out, "    use crate::FieldType;").unwrap();
+    writeln!(
+        out,
+        "    use crate::fast_validator::{{StaticFieldMeta, StaticGroupSpec, StaticMessageSpec, StaticSpec, TagBitset}};"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    use crate::tags::{{BEGIN_STRING as TAG_BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_TYPE}};"
+    )
+    .unwrap();
     writeln!(out).unwrap();
-    writeln!(out, "    pub(crate) const BEGIN_STRING: &str = {begin_string:?};").unwrap();
-    writeln!(out, "    pub(crate) const BEGIN_PREFIX: &[u8] = {begin_prefix:?}.as_bytes();").unwrap();
-    writeln!(out, "    pub(crate) const BITSET_WORDS: usize = {bitset_words};").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_KNOWN: u8 = 1 << 0;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_HEADER: u8 = 1 << 1;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_TRAILER: u8 = 1 << 2;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_GROUP_COUNT: u8 = 1 << 3;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_HAS_DATA: u8 = 1 << 4;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_ENUM_CHAR: u8 = 1 << 5;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_ENUM_INT: u8 = 1 << 6;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_ENUM_STR: u8 = 1 << 7;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_ENUM_ANY: u8 = FLAG_ENUM_CHAR | FLAG_ENUM_INT | FLAG_ENUM_STR;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_SPECIAL: u8 = FLAG_GROUP_COUNT | FLAG_HAS_DATA;").unwrap();
-    writeln!(out, "    pub(crate) const FLAG_HEADER_OR_TRAILER: u8 = FLAG_HEADER | FLAG_TRAILER;").unwrap();
+    writeln!(out, "    pub struct Spec;").unwrap();
     writeln!(out).unwrap();
-
-    writeln!(out, "    #[derive(Debug, Clone, Copy)]").unwrap();
-    writeln!(out, "    pub(crate) struct StaticFieldMeta {{").unwrap();
-    writeln!(out, "        pub field_type: FieldType,").unwrap();
-    writeln!(out, "        pub flags: u8,").unwrap();
-    writeln!(out, "        pub aux: u16,").unwrap();
-    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    const BITSET_WORDS: usize = {bitset_words};").unwrap();
+    writeln!(out, "    const BEGIN_STRING: &str = {begin_string:?};").unwrap();
+    writeln!(out, "    const BEGIN_PREFIX: &[u8] = {begin_prefix:?}.as_bytes();").unwrap();
     writeln!(out).unwrap();
 
-    writeln!(out, "    impl StaticFieldMeta {{").unwrap();
-    writeln!(out, "        pub(crate) const UNKNOWN: Self = Self {{ field_type: FieldType::String, flags: 0, aux: 0 }};").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_known(self) -> bool {{ (self.flags & FLAG_KNOWN) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_header(self) -> bool {{ (self.flags & FLAG_HEADER) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_header_or_trailer(self) -> bool {{ (self.flags & FLAG_HEADER_OR_TRAILER) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_group_count(self) -> bool {{ (self.flags & FLAG_GROUP_COUNT) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn has_data(self) -> bool {{ (self.flags & FLAG_HAS_DATA) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_special(self) -> bool {{ (self.flags & FLAG_SPECIAL) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn has_enum(self) -> bool {{ (self.flags & FLAG_ENUM_ANY) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_enum_char(self) -> bool {{ (self.flags & FLAG_ENUM_CHAR) != 0 }}").unwrap();
-    writeln!(out, "        #[inline(always)] pub(crate) const fn is_enum_int(self) -> bool {{ (self.flags & FLAG_ENUM_INT) != 0 }}").unwrap();
-    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    #[derive(Clone, Copy)]").unwrap();
+    writeln!(out, "    pub struct SpecTagBits([u64; BITSET_WORDS]);").unwrap();
     writeln!(out).unwrap();
+    writeln!(out, "    impl TagBitset for SpecTagBits {{").unwrap();
+    writeln!(out, "        const EMPTY: Self = Self([0u64; BITSET_WORDS]);").unwrap();
+    writeln!(out, "        const WITH_FRAME_TAGS: Self = {{").unwrap();
+    writeln!(out, "            let mut words = [0u64; BITSET_WORDS];").unwrap();
+    writeln!(out, "            words[0] = (1u64 << TAG_BEGIN_STRING)").unwrap();
+    writeln!(out, "                | (1u64 << BODY_LENGTH)").unwrap();
+    writeln!(out, "                | (1u64 << CHECK_SUM)").unwrap();
+    writeln!(out, "                | (1u64 << MSG_TYPE);").unwrap();
+    writeln!(out, "            Self(words)").unwrap();
+    writeln!(out, "        }};").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline(always)]").unwrap();
+    writeln!(out, "        fn or_word0(&mut self, mask: u64) {{").unwrap();
+    writeln!(out, "            self.0[0] |= mask;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline(always)]").unwrap();
+    writeln!(out, "        fn word0(&self) -> u64 {{").unwrap();
+    writeln!(out, "            self.0[0]").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline(always)]").unwrap();
+    writeln!(out, "        fn insert(&mut self, tag: u32) -> bool {{").unwrap();
+    writeln!(out, "            let word = (tag >> 6) as usize;").unwrap();
+    writeln!(out, "            if word >= BITSET_WORDS {{").unwrap();
+    writeln!(out, "                return true;").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            let mask = 1u64 << (tag & 63);").unwrap();
+    writeln!(out, "            let existed = (self.0[word] & mask) != 0;").unwrap();
+    writeln!(out, "            self.0[word] |= mask;").unwrap();
+    writeln!(out, "            !existed").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline(always)]").unwrap();
+    writeln!(out, "        fn contains(&self, tag: u32) -> bool {{").unwrap();
+    writeln!(out, "            let word = (tag >> 6) as usize;").unwrap();
+    writeln!(
+        out,
+        "            word < BITSET_WORDS && (self.0[word] & (1u64 << (tag & 63))) != 0"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}\n").unwrap();
 
     // Dense 4-byte-per-tag FIELD_META array (fits completely in L1 data cache)
     // plus compact u128 bitmask table for single-ASCII and small-int (0..=127) enums.
@@ -1296,7 +1599,7 @@ fn emit_static_spec_module(
 
     writeln!(
         out,
-        "    pub(crate) static FIELD_META: [StaticFieldMeta; {}] = [",
+        "    static FIELD_META: [StaticFieldMeta; {}] = [",
         max_tag + 1
     )
     .unwrap();
@@ -1371,7 +1674,7 @@ fn emit_static_spec_module(
 
     writeln!(
         out,
-        "    pub(crate) static ENUM_MASKS: [u128; {}] = [",
+        "    static ENUM_MASKS: [u128; {}] = [",
         enum_masks.len()
     )
     .unwrap();
@@ -1380,9 +1683,9 @@ fn emit_static_spec_module(
     }
     writeln!(out, "    ];\n").unwrap();
 
-    // Fallback byte-match enum validator (only ~9 multi-char string enum fields).
+    // Fallback byte-match enum validator (only multi-char string enum fields).
     writeln!(out, "    #[inline]").unwrap();
-    writeln!(out, "    pub(crate) fn is_valid_str_enum(tag: u32, val: &[u8]) -> bool {{").unwrap();
+    writeln!(out, "    fn is_valid_str_enum(tag: u32, val: &[u8]) -> bool {{").unwrap();
     writeln!(out, "        match tag {{").unwrap();
     for f in &str_enum_fields {
         write!(out, "            {} => matches!(val, ", f.tag).unwrap();
@@ -1398,53 +1701,33 @@ fn emit_static_spec_module(
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}\n").unwrap();
 
-    // Static group & message schema structs.
-    writeln!(out, "    pub(crate) struct StaticGroupSpec {{").unwrap();
-    writeln!(out, "        pub num_in_group_tag: u32,").unwrap();
-    writeln!(out, "        pub name: &'static str,").unwrap();
-    writeln!(out, "        pub delimiter_tag: u32,").unwrap();
-    writeln!(out, "        pub allowed_bits: [u64; BITSET_WORDS],").unwrap();
-    writeln!(out, "        pub required_tags: &'static [u32],").unwrap();
-    writeln!(out, "        pub nested_groups: &'static [StaticGroupSpec],").unwrap();
-    writeln!(out, "    }}\n").unwrap();
-
-    writeln!(out, "    pub(crate) struct StaticMessageSpec {{").unwrap();
-    writeln!(out, "        pub name: &'static str,").unwrap();
-    writeln!(out, "        pub msg_type: &'static str,").unwrap();
-    writeln!(out, "        pub allowed_bits: [u64; BITSET_WORDS],").unwrap();
-    writeln!(out, "        pub required_word0: u64,").unwrap();
-    writeln!(out, "        pub has_high_required: bool,").unwrap();
-    writeln!(out, "        pub required_tags: &'static [u32],").unwrap();
-    writeln!(out, "        pub groups: &'static [StaticGroupSpec],").unwrap();
-    writeln!(out, "    }}\n").unwrap();
-
     // Emit header/trailer static specs.
     let (hdr_req0, hdr_high) = required_word0(&header_ir.required_tags);
     let (trl_req0, trl_high) = required_word0(&trailer_ir.required_tags);
-    writeln!(out, "    pub(crate) const HEADER_REQUIRED_WORD0: u64 = {hdr_req0:#018x};").unwrap();
-    writeln!(out, "    pub(crate) const HEADER_HAS_HIGH_REQUIRED: bool = {hdr_high};").unwrap();
+    writeln!(out, "    const HEADER_REQUIRED_WORD0: u64 = {hdr_req0:#018x};").unwrap();
+    writeln!(out, "    const HEADER_HAS_HIGH_REQUIRED: bool = {hdr_high};").unwrap();
     writeln!(
         out,
-        "    pub(crate) const HEADER_REQUIRED: &[u32] = &{:?};",
+        "    const HEADER_REQUIRED: &[u32] = &{:?};",
         header_ir.required_tags
     )
     .unwrap();
-    write!(out, "    pub(crate) static HEADER_GROUPS: &[StaticGroupSpec] = &[").unwrap();
+    write!(out, "    static HEADER_GROUPS: &[StaticGroupSpec] = &[").unwrap();
     for g in &header_ir.groups {
         emit_static_group_literal(out, g, bitset_words);
         write!(out, ", ").unwrap();
     }
     writeln!(out, "];").unwrap();
 
-    writeln!(out, "    pub(crate) const TRAILER_REQUIRED_WORD0: u64 = {trl_req0:#018x};").unwrap();
-    writeln!(out, "    pub(crate) const TRAILER_HAS_HIGH_REQUIRED: bool = {trl_high};").unwrap();
+    writeln!(out, "    const TRAILER_REQUIRED_WORD0: u64 = {trl_req0:#018x};").unwrap();
+    writeln!(out, "    const TRAILER_HAS_HIGH_REQUIRED: bool = {trl_high};").unwrap();
     writeln!(
         out,
-        "    pub(crate) const TRAILER_REQUIRED: &[u32] = &{:?};",
+        "    const TRAILER_REQUIRED: &[u32] = &{:?};",
         trailer_ir.required_tags
     )
     .unwrap();
-    write!(out, "    pub(crate) static TRAILER_GROUPS: &[StaticGroupSpec] = &[").unwrap();
+    write!(out, "    static TRAILER_GROUPS: &[StaticGroupSpec] = &[").unwrap();
     for g in &trailer_ir.groups {
         emit_static_group_literal(out, g, bitset_words);
         write!(out, ", ").unwrap();
@@ -1461,7 +1744,7 @@ fn emit_static_spec_module(
         let (req0, has_high) = required_word0(&section.required_tags);
         write!(
             out,
-            "    static {const_name}: StaticMessageSpec = StaticMessageSpec {{ name: {name:?}, msg_type: {msg_type:?}, allowed_bits: {bits:?}, required_word0: {req0:#018x}, has_high_required: {has_high}, required_tags: &{:?}, groups: &[",
+            "    static {const_name}: StaticMessageSpec = StaticMessageSpec {{ name: {name:?}, msg_type: {msg_type:?}, allowed_bits: &{bits:?}, required_word0: {req0:#018x}, has_high_required: {has_high}, required_tags: &{:?}, groups: &[",
             section.required_tags
         )
         .unwrap();
@@ -1496,12 +1779,16 @@ fn emit_static_spec_module(
     writeln!(out, "    #[inline(always)]").unwrap();
     writeln!(
         out,
-        "    pub(crate) fn lookup_message(msg_type: &[u8]) -> Option<&'static StaticMessageSpec> {{"
+        "    fn lookup_message(msg_type: &[u8]) -> Option<&'static StaticMessageSpec> {{"
     )
     .unwrap();
     writeln!(out, "        if msg_type.len() == 1 {{").unwrap();
     writeln!(out, "            let b = msg_type[0];").unwrap();
-    writeln!(out, "            return if b < 128 {{ MSG_BY_ASCII[b as usize] }} else {{ None }};").unwrap();
+    writeln!(
+        out,
+        "            return if b < 128 {{ MSG_BY_ASCII[b as usize] }} else {{ None }};"
+    )
+    .unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "        lookup_message_multi(msg_type)").unwrap();
     writeln!(out, "    }}\n").unwrap();
@@ -1517,6 +1804,64 @@ fn emit_static_spec_module(
         writeln!(out, "            b{msg_type:?} => Some(&{const_name}),").unwrap();
     }
     writeln!(out, "            _ => None,").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}\n").unwrap();
+
+    writeln!(out, "    impl StaticSpec for Spec {{").unwrap();
+    writeln!(out, "        type TagBits = SpecTagBits;").unwrap();
+    writeln!(out, "        const BEGIN_STRING: &'static str = BEGIN_STRING;").unwrap();
+    writeln!(out, "        const BEGIN_PREFIX: &'static [u8] = BEGIN_PREFIX;").unwrap();
+    writeln!(out, "        const FIELD_META: &'static [StaticFieldMeta] = &FIELD_META;").unwrap();
+    writeln!(out, "        const ENUM_MASKS: &'static [u128] = &ENUM_MASKS;").unwrap();
+    writeln!(
+        out,
+        "        const HEADER_REQUIRED_WORD0: u64 = HEADER_REQUIRED_WORD0;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const HEADER_HAS_HIGH_REQUIRED: bool = HEADER_HAS_HIGH_REQUIRED;"
+    )
+    .unwrap();
+    writeln!(out, "        const HEADER_REQUIRED: &'static [u32] = HEADER_REQUIRED;").unwrap();
+    writeln!(
+        out,
+        "        const HEADER_GROUPS: &'static [StaticGroupSpec] = HEADER_GROUPS;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const TRAILER_REQUIRED_WORD0: u64 = TRAILER_REQUIRED_WORD0;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const TRAILER_HAS_HIGH_REQUIRED: bool = TRAILER_HAS_HIGH_REQUIRED;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const TRAILER_REQUIRED: &'static [u32] = TRAILER_REQUIRED;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        const TRAILER_GROUPS: &'static [StaticGroupSpec] = TRAILER_GROUPS;"
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline(always)]").unwrap();
+    writeln!(
+        out,
+        "        fn lookup_message(msg_type: &[u8]) -> Option<&'static StaticMessageSpec> {{"
+    )
+    .unwrap();
+    writeln!(out, "            lookup_message(msg_type)").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "        #[inline]").unwrap();
+    writeln!(out, "        fn is_valid_str_enum(tag: u32, val: &[u8]) -> bool {{").unwrap();
+    writeln!(out, "            is_valid_str_enum(tag, val)").unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -1581,7 +1926,7 @@ fn emit_static_group_literal(out: &mut String, g: &StaticGroupIr, bitset_words: 
     let bits = make_bitset(&g.allowed_tags, bitset_words);
     write!(
         out,
-        "StaticGroupSpec {{ num_in_group_tag: {}, name: {:?}, delimiter_tag: {}, allowed_bits: {:?}, required_tags: &{:?}, nested_groups: &[",
+        "StaticGroupSpec {{ num_in_group_tag: {}, name: {:?}, delimiter_tag: {}, allowed_bits: &{:?}, required_tags: &{:?}, nested_groups: &[",
         g.num_in_group_tag, g.name, g.delimiter_tag, bits, g.required_tags
     )
     .unwrap();

@@ -3,7 +3,6 @@ use std::cell::RefCell;
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 use crate::dictionary::FieldType;
-use crate::fix44::static_spec::{BEGIN_PREFIX, BEGIN_STRING as SPEC_BEGIN_STRING};
 use crate::message_ref::{DecodeScratch, parse_ascii_u64};
 use crate::tags::{
     BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
@@ -34,16 +33,26 @@ pub(crate) struct FrameHeader<'a> {
 }
 
 /// Parses Tag 8 (`BeginString`) and Tag 9 (`BodyLength`), validating frame bounds.
-/// Shared by both [`crate::FastValidator`] and [`Message::decode_next_ref`].
+/// Shared by both [`crate::SpecFastValidator`] and [`Message::decode_next_ref`].
 #[inline]
 pub(crate) fn parse_frame_header(raw: &str) -> Result<FrameHeader<'_>, DecodeError> {
+    parse_frame_header_with_hint(raw, "FIX.4.4", b"8=FIX.4.4\x01")
+}
+
+/// Parses Tag 8 (`BeginString`) and Tag 9 (`BodyLength`) with a spec-specific fast-path prefix hint.
+#[inline]
+pub(crate) fn parse_frame_header_with_hint<'a>(
+    raw: &'a str,
+    expected_begin: &'static str,
+    expected_prefix: &'static [u8],
+) -> Result<FrameHeader<'a>, DecodeError> {
     let bytes = raw.as_bytes();
     if bytes.is_empty() {
         return Err(DecodeError::MalformedField(String::new()));
     }
 
-    let (begin_string, pos) = if bytes.starts_with(BEGIN_PREFIX) {
-        (SPEC_BEGIN_STRING, BEGIN_PREFIX.len())
+    let (begin_string, pos) = if bytes.starts_with(expected_prefix) {
+        (expected_begin, expected_prefix.len())
     } else {
         scan_required_frame_field(raw, 0, bytes.len(), BEGIN_STRING)?
     };

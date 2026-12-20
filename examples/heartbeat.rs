@@ -1,4 +1,4 @@
-use fix_protocol::fix44::{Heartbeat, TEST_REQ_ID};
+use fix_protocol::fix42::{Heartbeat, TEST_REQ_ID};
 use fix_protocol::msg_types::HEARTBEAT;
 use fix_protocol::{Auth, Message};
 
@@ -16,7 +16,7 @@ fn main() {
     println!("msg1: {}", msg.encode());
 
     msg_seq_num += 1;
-    let mut msg2 = Message::new(HEARTBEAT, &auth, msg_seq_num);
+    let mut msg2 = Message::with_version(fix_protocol::FixVersion::Fix42, HEARTBEAT, &auth, msg_seq_num);
 
     msg2.add(fix_protocol::tags::TEST_REQ_ID, "DEF");
     println!("msg2: {}", msg2.encode());

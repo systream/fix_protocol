@@ -1,42 +1,199 @@
+use std::fmt;
+use std::marker::PhantomData;
+
 use crate::dictionary::FieldType;
-use crate::fix44::static_spec::{
-    BEGIN_STRING as SPEC_BEGIN_STRING, BITSET_WORDS, ENUM_MASKS, FIELD_META, HEADER_GROUPS,
-    HEADER_HAS_HIGH_REQUIRED, HEADER_REQUIRED, HEADER_REQUIRED_WORD0, StaticFieldMeta,
-    StaticGroupSpec, StaticMessageSpec, TRAILER_GROUPS, TRAILER_HAS_HIGH_REQUIRED,
-    TRAILER_REQUIRED, TRAILER_REQUIRED_WORD0, is_valid_str_enum, lookup_message,
-};
 use crate::message_ref::{DecodeScratch, MessageRef, parse_ascii_u64};
-use crate::tags::{
-    BEGIN_STRING, BODY_LENGTH, CHECK_SUM, MSG_SEQ_NUM, MSG_TYPE, SENDER_COMP_ID, SENDING_TIME,
-    TARGET_COMP_ID,
-};
+use crate::tags::{MSG_SEQ_NUM, SENDER_COMP_ID, SENDING_TIME, TARGET_COMP_ID};
 use crate::validator::{Section, ValidationConfig, ValidationError};
 use crate::wire::{
-    Scanner, is_valid_type_bytes, is_valid_utc_timestamp, parse_frame_header,
+    Scanner, is_valid_type_bytes, is_valid_utc_timestamp, parse_frame_header_with_hint,
     scan_canonical_header, scan_msg_type, validate_checksum_slow, validate_fast_checksum,
     with_scratch,
 };
 use crate::{DecodeError, Message};
 
-/// High-performance, compile-time-backed FIX 4.4 decoder and validator.
+pub use crate::FastValidator;
+
+#[doc(hidden)]
+pub const FLAG_KNOWN: u8 = 1 << 0;
+#[doc(hidden)]
+pub const FLAG_HEADER: u8 = 1 << 1;
+#[doc(hidden)]
+pub const FLAG_TRAILER: u8 = 1 << 2;
+#[doc(hidden)]
+pub const FLAG_GROUP_COUNT: u8 = 1 << 3;
+#[doc(hidden)]
+pub const FLAG_HAS_DATA: u8 = 1 << 4;
+#[doc(hidden)]
+pub const FLAG_ENUM_CHAR: u8 = 1 << 5;
+#[doc(hidden)]
+pub const FLAG_ENUM_INT: u8 = 1 << 6;
+#[doc(hidden)]
+pub const FLAG_ENUM_STR: u8 = 1 << 7;
+#[doc(hidden)]
+pub const FLAG_ENUM_ANY: u8 = FLAG_ENUM_CHAR | FLAG_ENUM_INT | FLAG_ENUM_STR;
+#[doc(hidden)]
+pub const FLAG_SPECIAL: u8 = FLAG_GROUP_COUNT | FLAG_HAS_DATA;
+#[doc(hidden)]
+pub const FLAG_HEADER_OR_TRAILER: u8 = FLAG_HEADER | FLAG_TRAILER;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy)]
+pub struct StaticFieldMeta {
+    pub field_type: FieldType,
+    pub flags: u8,
+    pub aux: u16,
+}
+
+impl StaticFieldMeta {
+    pub const UNKNOWN: Self = Self {
+        field_type: FieldType::String,
+        flags: 0,
+        aux: 0,
+    };
+    #[inline(always)]
+    pub const fn is_known(self) -> bool {
+        (self.flags & FLAG_KNOWN) != 0
+    }
+    #[inline(always)]
+    pub const fn is_header(self) -> bool {
+        (self.flags & FLAG_HEADER) != 0
+    }
+    #[inline(always)]
+    pub const fn is_header_or_trailer(self) -> bool {
+        (self.flags & FLAG_HEADER_OR_TRAILER) != 0
+    }
+    #[inline(always)]
+    pub const fn is_group_count(self) -> bool {
+        (self.flags & FLAG_GROUP_COUNT) != 0
+    }
+    #[inline(always)]
+    pub const fn has_data(self) -> bool {
+        (self.flags & FLAG_HAS_DATA) != 0
+    }
+    #[inline(always)]
+    pub const fn is_special(self) -> bool {
+        (self.flags & FLAG_SPECIAL) != 0
+    }
+    #[inline(always)]
+    pub const fn has_enum(self) -> bool {
+        (self.flags & FLAG_ENUM_ANY) != 0
+    }
+    #[inline(always)]
+    pub const fn is_enum_char(self) -> bool {
+        (self.flags & FLAG_ENUM_CHAR) != 0
+    }
+    #[inline(always)]
+    pub const fn is_enum_int(self) -> bool {
+        (self.flags & FLAG_ENUM_INT) != 0
+    }
+}
+
+#[doc(hidden)]
+pub struct StaticGroupSpec {
+    pub num_in_group_tag: u32,
+    pub name: &'static str,
+    pub delimiter_tag: u32,
+    pub allowed_bits: &'static [u64],
+    pub required_tags: &'static [u32],
+    pub nested_groups: &'static [StaticGroupSpec],
+}
+
+#[doc(hidden)]
+pub struct StaticMessageSpec {
+    pub name: &'static str,
+    pub msg_type: &'static str,
+    pub allowed_bits: &'static [u64],
+    pub required_word0: u64,
+    pub has_high_required: bool,
+    pub required_tags: &'static [u32],
+    pub groups: &'static [StaticGroupSpec],
+}
+
+#[doc(hidden)]
+pub trait TagBitset: Copy {
+    const EMPTY: Self;
+    const WITH_FRAME_TAGS: Self;
+
+    fn or_word0(&mut self, mask: u64);
+    fn word0(&self) -> u64;
+    fn insert(&mut self, tag: u32) -> bool;
+    fn contains(&self, tag: u32) -> bool;
+}
+
+#[doc(hidden)]
+pub trait StaticSpec {
+    type TagBits: TagBitset;
+
+    const BEGIN_STRING: &'static str;
+    const BEGIN_PREFIX: &'static [u8];
+    const FIELD_META: &'static [StaticFieldMeta];
+    const ENUM_MASKS: &'static [u128];
+    const HEADER_REQUIRED_WORD0: u64;
+    const HEADER_HAS_HIGH_REQUIRED: bool;
+    const HEADER_REQUIRED: &'static [u32];
+    const HEADER_GROUPS: &'static [StaticGroupSpec];
+    const TRAILER_REQUIRED_WORD0: u64;
+    const TRAILER_HAS_HIGH_REQUIRED: bool;
+    const TRAILER_REQUIRED: &'static [u32];
+    const TRAILER_GROUPS: &'static [StaticGroupSpec];
+
+    fn lookup_message(msg_type: &[u8]) -> Option<&'static StaticMessageSpec>;
+    fn is_valid_str_enum(tag: u32, val: &[u8]) -> bool;
+}
+
+/// High-performance, compile-time-backed FIX decoder and validator for a generated specification `S`.
 ///
-/// Backed by static tables generated by `build.rs` from `specs/FIX44.xml`:
+/// Each generated spec module exposes a type alias (e.g. `fix42::FastValidator`, `fix44::FastValidator`),
+/// and `fix_protocol::FastValidator` aliases the default spec (`fix44::FastValidator` when present).
+///
+/// Backed by static tables generated by `build.rs`:
 /// - Zero startup cost (no XML parsing at runtime)
 /// - O(1) `MsgType` table and `u128` bitmask enum validation (no `HashMap` lookups)
 /// - Single-pass `&[u8]` scanning with lazy `OffsetDateTime` construction
 /// - Zero-allocation decoding into [`MessageRef`] via a reusable [`DecodeScratch`] buffer
-#[derive(Debug, Clone, Default)]
-pub struct FastValidator {
+pub struct SpecFastValidator<S: StaticSpec> {
     config: ValidationConfig,
+    _spec: PhantomData<fn() -> S>,
 }
 
-impl FastValidator {
+impl<S: StaticSpec> fmt::Debug for SpecFastValidator<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpecFastValidator")
+            .field("begin_string", &S::BEGIN_STRING)
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl<S: StaticSpec> Clone for SpecFastValidator<S> {
+    fn clone(&self) -> Self {
+        Self {
+            config: self.config.clone(),
+            _spec: PhantomData,
+        }
+    }
+}
+
+impl<S: StaticSpec> Default for SpecFastValidator<S> {
+    fn default() -> Self {
+        Self {
+            config: ValidationConfig::default(),
+            _spec: PhantomData,
+        }
+    }
+}
+
+impl<S: StaticSpec> SpecFastValidator<S> {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub fn with_config(config: ValidationConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            _spec: PhantomData,
+        }
     }
 
     pub fn config(&self) -> &ValidationConfig {
@@ -47,7 +204,7 @@ impl FastValidator {
         self.config = config;
     }
 
-    /// Zero-copy decode & validate a single complete FIX 4.4 message into [`MessageRef`].
+    /// Zero-copy decode & validate a single complete FIX message into [`MessageRef`].
     ///
     /// Fails if trailing bytes remain after the message.
     #[inline]
@@ -63,7 +220,7 @@ impl FastValidator {
         Ok(msg)
     }
 
-    /// Zero-copy decode & validate the next FIX 4.4 message from a stream buffer.
+    /// Zero-copy decode & validate the next FIX message from a stream buffer.
     ///
     /// Returns `(MessageRef, bytes_consumed)` with zero heap allocations once `scratch` has capacity.
     pub fn decode_next_ref<'a>(
@@ -71,10 +228,10 @@ impl FastValidator {
         raw: &'a str,
         scratch: &'a mut DecodeScratch,
     ) -> Result<(MessageRef<'a>, usize), ValidationError> {
-        let frame = parse_frame_header(raw)?;
-        if self.config.validate_begin_string && frame.begin_string != SPEC_BEGIN_STRING {
+        let frame = parse_frame_header_with_hint(raw, S::BEGIN_STRING, S::BEGIN_PREFIX)?;
+        if self.config.validate_begin_string && frame.begin_string != S::BEGIN_STRING {
             return Err(ValidationError::VersionMismatch {
-                expected: SPEC_BEGIN_STRING.to_string(),
+                expected: S::BEGIN_STRING.to_string(),
                 actual: frame.begin_string.to_string(),
             });
         }
@@ -87,18 +244,18 @@ impl FastValidator {
         }
 
         let (msg_type, body_pos) = scan_msg_type(raw, bytes, frame.header_size, frame.body_end)?;
-        let Some(msg_spec) = lookup_message(msg_type.as_bytes()) else {
+        let Some(msg_spec) = S::lookup_message(msg_type.as_bytes()) else {
             return Err(ValidationError::UnknownMsgType(msg_type.to_string()));
         };
 
         scratch.clear();
-        let mut seen = TagBits::WITH_FRAME_TAGS;
+        let mut seen = S::TagBits::WITH_FRAME_TAGS;
         let mut current_section = Section::Header;
         let mut scanner = Scanner::new(raw, body_pos, frame.body_end);
 
         // Fast path for canonical `49=... 56=... 34=... 52=...` header prefix.
         let hdr = scan_canonical_header(&mut scanner, !self.config.validate_field_types);
-        seen.0[0] |= hdr.seen_word0;
+        seen.or_word0(hdr.seen_word0);
         let mut sender_comp_id = hdr.sender_comp_id;
         let mut target_comp_id = hdr.target_comp_id;
         let mut msg_seq_num = hdr.msg_seq_num;
@@ -106,7 +263,7 @@ impl FastValidator {
 
         while !scanner.is_empty() {
             let (tag, val_start, val_end) = scanner.next_field()?;
-            let Some(&meta) = FIELD_META.get(tag as usize).filter(|m| m.is_known()) else {
+            let Some(&meta) = S::FIELD_META.get(tag as usize).filter(|m| m.is_known()) else {
                 if self.config.allow_unknown_fields {
                     scratch.push(tag, val_start, val_end);
                     continue;
@@ -115,7 +272,7 @@ impl FastValidator {
             };
 
             let section = if !meta.is_header_or_trailer() {
-                if bit_contains(&msg_spec.allowed_bits, tag) {
+                if bit_contains(msg_spec.allowed_bits, tag) {
                     Section::Body
                 } else {
                     self.handle_unexpected_field(
@@ -173,14 +330,14 @@ impl FastValidator {
             if meta.is_special() {
                 let groups = match section {
                     Section::Body => msg_spec.groups,
-                    Section::Header => HEADER_GROUPS,
-                    Section::Trailer => TRAILER_GROUPS,
+                    Section::Header => S::HEADER_GROUPS,
+                    Section::Trailer => S::TRAILER_GROUPS,
                 };
                 self.handle_special_field(&mut scanner, tag, meta, val_bytes, groups, scratch)?;
             }
         }
 
-        check_required_tags(&seen, msg_spec)?;
+        check_required_tags::<S>(&seen, msg_spec)?;
 
         let msg_ref = MessageRef::new(
             raw,
@@ -195,12 +352,12 @@ impl FastValidator {
         Ok((msg_ref, frame.total_len))
     }
 
-    /// Decode and validate a single complete FIX 4.4 message into an owned [`Message`].
+    /// Decode and validate a single complete FIX message into an owned [`Message`].
     pub fn decode(&self, raw: &str) -> Result<Message, ValidationError> {
         with_scratch(|scratch| Ok(self.decode_ref(raw, scratch)?.to_owned_message()))
     }
 
-    /// Decode and validate the next FIX 4.4 message from a stream buffer into an owned [`Message`].
+    /// Decode and validate the next FIX message from a stream buffer into an owned [`Message`].
     pub fn decode_next(&self, raw: &str) -> Result<(Message, usize), ValidationError> {
         with_scratch(|scratch| {
             let (msg_ref, consumed) = self.decode_next_ref(raw, scratch)?;
@@ -320,7 +477,7 @@ impl FastValidator {
         scratch: &mut DecodeScratch,
     ) -> Result<(), ValidationError> {
         let mut entries_seen: usize = 0;
-        let mut entry_seen = TagBits::EMPTY;
+        let mut entry_seen = S::TagBits::EMPTY;
 
         while !scanner.is_empty() {
             let mut peek = *scanner;
@@ -331,7 +488,7 @@ impl FastValidator {
                     check_required_slice(group.required_tags, &entry_seen, || {
                         format!("group {}", group.name)
                     })?;
-                    entry_seen = TagBits::EMPTY;
+                    entry_seen = S::TagBits::EMPTY;
                 }
                 entries_seen += 1;
                 entry_seen.insert(tag);
@@ -341,12 +498,12 @@ impl FastValidator {
                     expected_delimiter: group.delimiter_tag,
                     actual_tag: tag,
                 });
-            } else if bit_contains(&group.allowed_bits, tag) {
+            } else if bit_contains(group.allowed_bits, tag) {
                 if !entry_seen.insert(tag) {
                     return Err(ValidationError::DuplicateTag { tag });
                 }
             } else if self.config.allow_unknown_fields
-                && !FIELD_META.get(tag as usize).is_some_and(|m| m.is_known())
+                && !S::FIELD_META.get(tag as usize).is_some_and(|m| m.is_known())
             {
                 *scanner = peek;
                 scratch.push(tag, val_start, val_end);
@@ -356,7 +513,7 @@ impl FastValidator {
             }
 
             *scanner = peek;
-            let meta = FIELD_META[tag as usize];
+            let meta = S::FIELD_META[tag as usize];
             let val_bytes = &scanner.bytes[val_start..val_end];
             self.validate_value(tag, meta, val_bytes)?;
             scratch.push(tag, val_start, val_end);
@@ -401,9 +558,9 @@ impl FastValidator {
             return Err(ValidationError::EmptyValue { tag });
         }
 
-        // Every FIX 4.4 enum value satisfies its field type, so one bitmask check proves both.
+        // Every standard FIX enum value satisfies its field type, so one bitmask check proves both.
         if meta.has_enum() && self.config.validate_enum_values {
-            if matches_enum(tag, meta, val) {
+            if matches_enum::<S>(tag, meta, val) {
                 return Ok(());
             }
             return self.enum_mismatch_error(tag, meta, val);
@@ -439,74 +596,42 @@ impl FastValidator {
 
 // --- Bitset, required-tag, and bitmask enum helpers ---
 
-#[derive(Clone, Copy)]
-struct TagBits([u64; BITSET_WORDS]);
-
-impl TagBits {
-    const EMPTY: Self = Self([0u64; BITSET_WORDS]);
-    const WITH_FRAME_TAGS: Self = {
-        let mut words = [0u64; BITSET_WORDS];
-        words[0] = (1u64 << BEGIN_STRING)
-            | (1u64 << BODY_LENGTH)
-            | (1u64 << CHECK_SUM)
-            | (1u64 << MSG_TYPE);
-        Self(words)
-    };
-
-    #[inline(always)]
-    fn insert(&mut self, tag: u32) -> bool {
-        let word = (tag >> 6) as usize;
-        if word >= BITSET_WORDS {
-            return true;
-        }
-        let mask = 1u64 << (tag & 63);
-        let existed = (self.0[word] & mask) != 0;
-        self.0[word] |= mask;
-        !existed
-    }
-
-    #[inline(always)]
-    fn contains(&self, tag: u32) -> bool {
-        bit_contains(&self.0, tag)
-    }
-}
-
 #[inline(always)]
-fn bit_contains(bits: &[u64; BITSET_WORDS], tag: u32) -> bool {
+fn bit_contains(bits: &[u64], tag: u32) -> bool {
     let word = (tag >> 6) as usize;
-    word < BITSET_WORDS && (bits[word] & (1u64 << (tag & 63))) != 0
+    word < bits.len() && (bits[word] & (1u64 << (tag & 63))) != 0
 }
 
 #[inline(always)]
-fn check_required_tags(
-    seen: &TagBits,
+fn check_required_tags<S: StaticSpec>(
+    seen: &S::TagBits,
     msg_spec: &StaticMessageSpec,
 ) -> Result<(), ValidationError> {
-    const HDR_TRL_WORD0: u64 = HEADER_REQUIRED_WORD0 | TRAILER_REQUIRED_WORD0;
-    const HDR_TRL_HIGH: bool = HEADER_HAS_HIGH_REQUIRED || TRAILER_HAS_HIGH_REQUIRED;
+    let hdr_trl_word0 = S::HEADER_REQUIRED_WORD0 | S::TRAILER_REQUIRED_WORD0;
+    let hdr_trl_high = S::HEADER_HAS_HIGH_REQUIRED || S::TRAILER_HAS_HIGH_REQUIRED;
 
-    let req0 = HDR_TRL_WORD0 | msg_spec.required_word0;
-    if (seen.0[0] & req0) == req0 && !HDR_TRL_HIGH && !msg_spec.has_high_required {
+    let req0 = hdr_trl_word0 | msg_spec.required_word0;
+    if (seen.word0() & req0) == req0 && !hdr_trl_high && !msg_spec.has_high_required {
         return Ok(());
     }
-    check_required_tags_slow(seen, msg_spec)
+    check_required_tags_slow::<S>(seen, msg_spec)
 }
 
 #[cold]
 #[inline(never)]
-fn check_required_tags_slow(
-    seen: &TagBits,
+fn check_required_tags_slow<S: StaticSpec>(
+    seen: &S::TagBits,
     msg_spec: &StaticMessageSpec,
 ) -> Result<(), ValidationError> {
-    check_required_slice(HEADER_REQUIRED, seen, || "Header".to_string())?;
+    check_required_slice(S::HEADER_REQUIRED, seen, || "Header".to_string())?;
     check_required_slice(msg_spec.required_tags, seen, || msg_spec.name.to_string())?;
-    check_required_slice(TRAILER_REQUIRED, seen, || "Trailer".to_string())
+    check_required_slice(S::TRAILER_REQUIRED, seen, || "Trailer".to_string())
 }
 
 #[inline]
-fn check_required_slice(
+fn check_required_slice<B: TagBitset>(
     required: &[u32],
-    seen: &TagBits,
+    seen: &B,
     context: impl FnOnce() -> String,
 ) -> Result<(), ValidationError> {
     for &tag in required {
@@ -531,34 +656,34 @@ fn invalid_field_type(tag: u32, expected: FieldType, val: &[u8]) -> ValidationEr
 }
 
 #[inline(always)]
-fn matches_enum(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
+fn matches_enum<S: StaticSpec>(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
     if meta.field_type == FieldType::MultipleValueString {
-        return matches_multi_enum(tag, meta, val);
+        return matches_multi_enum::<S>(tag, meta, val);
     }
-    matches_single_enum(tag, meta, val)
+    matches_single_enum::<S>(tag, meta, val)
 }
 
 #[inline(always)]
-fn matches_single_enum(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
+fn matches_single_enum<S: StaticSpec>(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
     if meta.is_enum_char() {
         return val.len() == 1
             && val[0] < 128
-            && ((ENUM_MASKS[meta.aux as usize] >> val[0]) & 1) != 0;
+            && ((S::ENUM_MASKS[meta.aux as usize] >> val[0]) & 1) != 0;
     }
     if meta.is_enum_int() {
         return parse_small_u8_canonical(val)
-            .is_some_and(|n| ((ENUM_MASKS[meta.aux as usize] >> n) & 1) != 0);
+            .is_some_and(|n| ((S::ENUM_MASKS[meta.aux as usize] >> n) & 1) != 0);
     }
-    is_valid_str_enum(tag, val)
+    S::is_valid_str_enum(tag, val)
 }
 
 #[inline]
-fn matches_multi_enum(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
+fn matches_multi_enum<S: StaticSpec>(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
     if meta.is_enum_char() {
         if val.len() & 1 == 0 {
             return false;
         }
-        let mask = ENUM_MASKS[meta.aux as usize];
+        let mask = S::ENUM_MASKS[meta.aux as usize];
         return val.chunks(2).all(|pair| {
             pair[0] < 128
                 && ((mask >> pair[0]) & 1) != 0
@@ -566,7 +691,7 @@ fn matches_multi_enum(tag: u32, meta: StaticFieldMeta, val: &[u8]) -> bool {
         });
     }
     val.split(|&b| b == b' ')
-        .all(|tok| !tok.is_empty() && matches_single_enum(tag, meta, tok))
+        .all(|tok| !tok.is_empty() && matches_single_enum::<S>(tag, meta, tok))
 }
 
 /// Parses a canonical decimal integer in `0..=127` with no leading zeros.

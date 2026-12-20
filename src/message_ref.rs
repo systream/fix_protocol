@@ -3,8 +3,7 @@ use std::borrow::Cow;
 use time::OffsetDateTime;
 
 use crate::wire::parse_utc_timestamp_direct;
-use crate::fix44::static_spec::lookup_message;
-use crate::{Auth, Field, FixVersion, Message};
+use crate::{Auth, Field, FixVersion, Message, intern_known_msg_type};
 
 /// Compact 12-byte offset entry storing a field's tag and byte slice span inside the wire buffer.
 ///
@@ -235,8 +234,8 @@ impl<'a> MessageRef<'a> {
         for s in self.spans {
             body.push(Field::new(s.tag, &raw[s.start as usize..s.end as usize]));
         }
-        let msg_type = match lookup_message(self.msg_type.as_bytes()) {
-            Some(spec) => Cow::Borrowed(spec.msg_type),
+        let msg_type = match intern_known_msg_type(self.msg_type.as_bytes()) {
+            Some(static_mt) => Cow::Borrowed(static_mt),
             None => Cow::Owned(self.msg_type.to_string()),
         };
         Message::from_parts(

@@ -1,3 +1,64 @@
+//! FIX protocol library with compile-time generated typestate builders and static validators
+//! for every QuickFIX XML specification in `specs/`.
+//!
+//! Each `specs/<NAME>.xml` file is automatically exposed as a top-level module (e.g.
+//! `fix_protocol::fix42`, `fix_protocol::fix44`), containing typed tags, enums, repeating group
+//! entry builders, typestate message builders, and a spec-specific `FastValidator`.
+//!
+//! # Examples
+//!
+//! Constructing a valid FIX 4.4 `Logon` message (required fields enforced at compile time via typestate):
+//! ```
+//! use fix_protocol::Auth;
+//! use fix_protocol::fix44::{
+//!     ENCRYPT_METHOD, EncryptMethod, HEART_BT_INT, Logon, RESET_SEQ_NUM_FLAG,
+//! };
+//!
+//! let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
+//! let msg = Logon::new()
+//!     .with(HEART_BT_INT, 30)
+//!     .with(ENCRYPT_METHOD, EncryptMethod::None)
+//!     .with(RESET_SEQ_NUM_FLAG, true)
+//!     .into_message(&auth, 1);
+//!
+//! assert_eq!(msg.begin_string(), "FIX.4.4");
+//! assert_eq!(msg.get_message_type(), "A");
+//! ```
+//!
+//! Omitting a required field (`HEART_BT_INT`) is a compile-time error:
+//! ```compile_fail
+//! use fix_protocol::Auth;
+//! use fix_protocol::fix44::{ENCRYPT_METHOD, EncryptMethod, Logon};
+//!
+//! let auth = Auth::new("CLIENT".into(), "EXCHANGE".into());
+//! let _msg = Logon::new()
+//!     .with(ENCRYPT_METHOD, EncryptMethod::None)
+//!     .into_message(&auth, 1);
+//! ```
+//!
+//! Passing a field that does not belong to `Logon` (`SIDE`) is also a compile-time error:
+//! ```compile_fail
+//! use fix_protocol::fix44::{ENCRYPT_METHOD, EncryptMethod, HEART_BT_INT, Logon, SIDE, Side};
+//!
+//! let _logon = Logon::new()
+//!     .with(ENCRYPT_METHOD, EncryptMethod::None)
+//!     .with(HEART_BT_INT, 30)
+//!     .with(SIDE, Side::Buy);
+//! ```
+//!
+//! Omitting a required field (`SIDE`) on `NewOrderSingle` is also a compile-time error:
+//! ```compile_fail
+//! use fix_protocol::Auth;
+//! use fix_protocol::fix44::{CL_ORD_ID, NewOrderSingle, ORD_TYPE, OrdType, TRANSACT_TIME};
+//!
+//! let auth = Auth::new("BUYER".into(), "VENUE".into());
+//! let _msg = NewOrderSingle::new()
+//!     .with(CL_ORD_ID, "ORD-1")
+//!     .with(TRANSACT_TIME, "20261219-11:30:00.000")
+//!     .with(ORD_TYPE, OrdType::Limit)
+//!     .into_message(&auth, 1);
+//! ```
+
 pub mod tags;
 pub mod msg_types;
 pub mod field;
@@ -5,12 +66,13 @@ pub mod dictionary;
 pub mod validator;
 pub mod message_ref;
 pub mod fast_validator;
-pub mod fix44;
 pub(crate) mod builder;
 mod wire;
 
+include!(concat!(env!("OUT_DIR"), "/specs_generated.rs"));
+
 pub use dictionary::{Dictionary, FieldSpec, FieldType, GroupSpec, MessageSpec, SectionSpec, SpecError};
-pub use fast_validator::FastValidator;
+pub use fast_validator::SpecFastValidator;
 pub use message_ref::{DecodeScratch, FieldRef, MessageRef};
 pub use validator::{Section, ValidationConfig, ValidationError, Validator};
 use std::borrow::Cow;
